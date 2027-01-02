@@ -5,6 +5,7 @@
 //
 // Exit 0: all checks passed; 77: no GPU device available.
 #include "muse_glimmer_test_common.hpp"
+#include "strata/quant/fp16.hpp"
 #include "bco_cold_split.hpp"
 #include "muse_nvfp4_d128.hpp"
 #include "prefill_nvfp4_gemm.hpp"
@@ -2410,6 +2411,329 @@ void test_prefill_scratch_dirty_and_throttle(const std::string& tmp) {
         std::printf("  [9D] MuseGlimmer::default_dcut_min_slope() 0.16 <-> 0.02 & muse_q8_decode_v2 tier PASS\n");
     }
 
+    // Run 9F before 9E so cold CUDA Graph capture starts with ensure_fdec_v2_k64_smem_attr() state[dev]==0.
+    // 9F. SM89-24G Q8_0 decode v2 KEYS=64 cp.async.cg (rows 1..8) & single-read M=16 (rows 9..16) parity vs stock v2
+    {
+        int dev = 0, major = 0;
+        size_t free_b = 0, total_b = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 8 &&
+            cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (size_t(256) << 20)) {
+            constexpr int kDim = 128;
+            constexpr int kHeads = 32;
+            constexpr int kKv = 2;
+            constexpr int kKvWidth = kKv * kDim;
+            constexpr int kScWidth = kKv * (kDim / 32);
+            constexpr int kMaxRows = 16;
+            constexpr int kMaxKv = 32768;
+            constexpr size_t kScoreFloats = size_t(kMaxRows) * size_t(kHeads) * 114u * 130u;
+            const float kScale = 1.0f / std::sqrt(float(kDim));
+
+            auto make_rng = [](uint64_t seed) {
+                return [s = seed]() mutable -> uint32_t {
+                    uint64_t x = s;
+                    x ^= x >> 12;
+                    x ^= x << 25;
+                    x ^= x >> 27;
+                    s = x;
+                    return uint32_t((x * 0x2545F4914F6CDD1DULL) >> 32);
+                };
+            };
+            auto next_f = [](auto& rng, bool outlier) -> float {
+                const float u1 = std::max(1e-7f, (float(rng() >> 8) + 0.5f) * (1.0f / 16777216.0f));
+                const float u2 = (float(rng() >> 8) + 0.5f) * (1.0f / 16777216.0f);
+                float v = std::sqrt(-2.0f * std::log(u1)) * std::cos(6.28318530718f * u2);
+                if (outlier && (rng() & 31u) == 0u) v = (rng() & 1u) ? 15.0f : -15.0f;
+                return v;
+            };
+            auto quant_row = [&](const float* src, int8_t* codes, uint16_t* scales) {
+                for (int b = 0; b < kScWidth; ++b) {
+                    float amax = 0.0f;
+                    for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(src[b * 32 + j]));
+                    const float d = (amax > 0.0f) ? std::min(amax / 127.0f, 515.5f) : 0.0f;
+                    const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                    scales[b] = strata::quant::fp32_to_fp16(d);
+                    for (int j = 0; j < 32; ++j) {
+                        const float q = std::min(std::max(std::nearbyint(src[b * 32 + j] * id), -127.0f), 127.0f);
+                        codes[b * 32 + j] = static_cast<int8_t>(q);
+                    }
+                }
+            };
+
+            cudaStream_t st = nullptr;
+            CHECK(cudaStreamCreate(&st) == cudaSuccess, "9F stream create");
+            struct FdecSm89Cleanup {
+                cudaStream_t st = nullptr;
+                float *d_q = nullptr, *d_score = nullptr, *d_ref = nullptr, *d_got = nullptr, *d_sinks = nullptr;
+                int8_t *d_kc = nullptr, *d_vc = nullptr;
+                uint16_t *d_ks = nullptr, *d_vs = nullptr;
+                long long* d_at = nullptr;
+                ~FdecSm89Cleanup() {
+                    set_muse_q8_decode_v2_for_test(-1);
+                    set_flash_dec_g16_for_test(-1);
+                    if (d_at) (void) cudaFree(d_at);
+                    if (d_sinks) (void) cudaFree(d_sinks);
+                    if (d_vs) (void) cudaFree(d_vs);
+                    if (d_ks) (void) cudaFree(d_ks);
+                    if (d_vc) (void) cudaFree(d_vc);
+                    if (d_kc) (void) cudaFree(d_kc);
+                    if (d_got) (void) cudaFree(d_got);
+                    if (d_ref) (void) cudaFree(d_ref);
+                    if (d_score) (void) cudaFree(d_score);
+                    if (d_q) (void) cudaFree(d_q);
+                    if (st) (void) cudaStreamDestroy(st);
+                }
+            } cl{};
+            cl.st = st;
+
+            const size_t out_floats = size_t(kMaxRows) * kHeads * kDim;
+            CHECK(cudaMalloc(&cl.d_q, out_floats * sizeof(float)) == cudaSuccess, "9F alloc d_q");
+            CHECK(cudaMalloc(&cl.d_score, kScoreFloats * sizeof(float)) == cudaSuccess, "9F alloc d_score");
+            CHECK(cudaMalloc(&cl.d_ref, out_floats * sizeof(float)) == cudaSuccess, "9F alloc d_ref");
+            CHECK(cudaMalloc(&cl.d_got, out_floats * sizeof(float)) == cudaSuccess, "9F alloc d_got");
+            CHECK(cudaMalloc(&cl.d_sinks, size_t(kHeads) * sizeof(float)) == cudaSuccess, "9F alloc d_sinks");
+            CHECK(cudaMalloc(&cl.d_kc, size_t(kMaxKv) * kKvWidth) == cudaSuccess, "9F alloc d_kc");
+            CHECK(cudaMalloc(&cl.d_vc, size_t(kMaxKv) * kKvWidth) == cudaSuccess, "9F alloc d_vc");
+            CHECK(cudaMalloc(&cl.d_ks, size_t(kMaxKv) * kScWidth * sizeof(uint16_t)) == cudaSuccess, "9F alloc d_ks");
+            CHECK(cudaMalloc(&cl.d_vs, size_t(kMaxKv) * kScWidth * sizeof(uint16_t)) == cudaSuccess, "9F alloc d_vs");
+            CHECK(cudaMalloc(&cl.d_at, 2 * sizeof(long long)) == cudaSuccess, "9F alloc d_at");
+
+            const Kvq8 kq{cl.d_kc, cl.d_ks, size_t(kKvWidth), size_t(kScWidth)};
+            const Kvq8 vq{cl.d_vc, cl.d_vs, size_t(kKvWidth), size_t(kScWidth)};
+            std::vector<float> h_q(out_floats), h_sinks(kHeads), row_buf(kKvWidth);
+            std::vector<int8_t> h_kc(size_t(kMaxKv) * kKvWidth), h_vc(size_t(kMaxKv) * kKvWidth);
+            std::vector<uint16_t> h_ks(size_t(kMaxKv) * kScWidth), h_vs(size_t(kMaxKv) * kScWidth);
+
+            auto poison_buf = [&](float* p, size_t n) {
+                CHECK(cudaMemsetAsync(p, 0x7F, n * sizeof(float), st) == cudaSuccess, "9F poison");
+            };
+
+            auto fill_and_upload = [&](bool outlier, uint64_t seed) {
+                auto rng = make_rng(seed);
+                for (float& x : h_q) x = next_f(rng, outlier);
+                for (float& x : h_sinks) x = next_f(rng, false) * 0.5f;
+                for (int t = 0; t < kMaxKv; ++t) {
+                    for (int c = 0; c < kKvWidth; ++c) row_buf[c] = next_f(rng, outlier);
+                    quant_row(row_buf.data(), h_kc.data() + size_t(t) * kKvWidth, h_ks.data() + size_t(t) * kScWidth);
+                    for (int c = 0; c < kKvWidth; ++c) row_buf[c] = next_f(rng, outlier);
+                    quant_row(row_buf.data(), h_vc.data() + size_t(t) * kKvWidth, h_vs.data() + size_t(t) * kScWidth);
+                }
+                // Inject int8_t(-128) codes to cover the signed-min dequant corner (0x80 ^ 0x80 == 0x00).
+                for (size_t i = 17; i < h_kc.size(); i += 257) h_kc[i] = static_cast<int8_t>(-128);
+                for (size_t i = 31; i < h_vc.size(); i += 263) h_vc[i] = static_cast<int8_t>(-128);
+                CHECK(cudaMemcpy(cl.d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                      "9F h2d q");
+                CHECK(cudaMemcpy(cl.d_sinks, h_sinks.data(), h_sinks.size() * sizeof(float), cudaMemcpyHostToDevice) ==
+                          cudaSuccess,
+                      "9F h2d sinks");
+                CHECK(cudaMemcpy(cl.d_kc, h_kc.data(), h_kc.size(), cudaMemcpyHostToDevice) == cudaSuccess, "9F h2d kc");
+                CHECK(cudaMemcpy(cl.d_vc, h_vc.data(), h_vc.size(), cudaMemcpyHostToDevice) == cudaSuccess, "9F h2d vc");
+                CHECK(cudaMemcpy(cl.d_ks, h_ks.data(), h_ks.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) ==
+                          cudaSuccess,
+                      "9F h2d ks");
+                CHECK(cudaMemcpy(cl.d_vs, h_vs.data(), h_vs.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) ==
+                          cudaSuccess,
+                      "9F h2d vs");
+            };
+
+            fill_and_upload(false, 0x20260409ULL);
+
+            CHECK(fdec_v2_k64_smem_state_for_test() == 0, "9F expected cold smem state 0 at entry");
+
+            // Cold CUDA Graph capture test BEFORE first eager k64 launch (verifies fail-closed fallback on sm_89 24G)
+            {
+                const int cap_rows = 8;
+                const int64_t cap_pos = kMaxKv - cap_rows;
+                const long long h_at[2] = {cap_pos, 0};
+                CHECK(cudaMemcpy(cl.d_at, h_at, sizeof(h_at), cudaMemcpyHostToDevice) == cudaSuccess,
+                      "9F cold-cap h2d at");
+                poison_buf(cl.d_got, out_floats);
+                poison_buf(cl.d_score, kScoreFloats);
+                set_flash_dec_g16_for_test(1);
+                set_muse_q8_decode_v2_for_test(1);
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t ge = nullptr;
+                CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal) == cudaSuccess, "9F cold begin capture");
+                attend(cl.d_q, nullptr, nullptr, 0, cap_rows, cl.d_score, cap_rows, cl.d_got, kDim, kHeads, kKv,
+                       kScale, st, 0, 0, false, cl.d_at, kMaxKv, kScoreFloats, kq, vq, cl.d_sinks, kScoreFloats);
+                CHECK(cudaStreamEndCapture(st, &gr) == cudaSuccess && gr != nullptr, "9F cold end capture");
+                CHECK(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0) == cudaSuccess && ge != nullptr,
+                      "9F cold instantiate");
+                CHECK(cudaGraphLaunch(ge, st) == cudaSuccess, "9F cold graph launch");
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "9F cold graph sync");
+                CHECK(fdec_v2_k64_smem_state_for_test() == 0, "9F cold capture must leave smem state 0 (fail-closed)");
+                const size_t n_out = size_t(cap_rows) * kHeads * kDim;
+                std::vector<float> ref(n_out), got(n_out);
+                CHECK(cudaMemcpy(got.data(), cl.d_got, n_out * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "9F cold d2h got");
+                CHECK(attend_g16_q8_v2_sm89_for_test(cl.d_q, 0, cap_rows, cl.d_score, cl.d_ref, kDim, kHeads, kKv,
+                                                     kScale, st, 0, cl.d_at, kMaxKv, kScoreFloats, kq, vq, cl.d_sinks,
+                                                     false),
+                      "9F cold ref launch");
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "9F cold ref sync");
+                CHECK(cudaMemcpy(ref.data(), cl.d_ref, n_out * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "9F cold d2h ref");
+                for (float x : got) CHECK(std::isfinite(x), "9F cold capture non-finite output");
+                const float ma = max_abs_diff_f32(got, ref);
+                CHECK(ma <= 1e-4f, "9F cold CUDA Graph capture parity exceeded 1e-4f");
+                (void) cudaGraphExecDestroy(ge);
+                (void) cudaGraphDestroy(gr);
+            }
+
+            float worst_k64 = 0.0f, worst_m16 = 0.0f;
+            bool checked_state_1 = false;
+
+            auto check_tol = [](const std::vector<float>& got, const std::vector<float>& ref, bool outlier,
+                                const char* tag, int n_ctx, int64_t pos, int rows, int ring,
+                                float& worst_k64_out, float& worst_m16_out) {
+                SliceStats stats;
+                for (size_t i = 0; i < got.size(); ++i) {
+                    CHECK(std::isfinite(got[i]), "9F non-finite output");
+                    stats.add(got[i], ref[i]);
+                }
+                const float ma = static_cast<float>(stats.max_abs);
+                const double cs = stats.cos();
+                if (rows <= 8) worst_k64_out = std::max(worst_k64_out, ma);
+                else worst_m16_out = std::max(worst_m16_out, ma);
+                const bool ok = outlier ? (ma <= 1e-3f && cs >= 0.999999) : (ma <= 1e-4f);
+                if (!ok) {
+                    std::fprintf(stderr, "DIAG 9F %s ol=%d n_ctx=%d pos=%lld rows=%d ring=%d ma=%.6e cos=%.9f\n",
+                                 tag, outlier ? 1 : 0, n_ctx, (long long) pos, rows, ring, ma, cs);
+                }
+                CHECK(ok, tag);
+            };
+
+            auto check_pair = [&](int n_ctx, int64_t pos, int rows, int ring, bool use_at, bool use_sinks,
+                                  bool outlier, const char* tag) {
+                const long long h_at[2] = {pos, 0};
+                if (use_at) {
+                    CHECK(cudaMemcpy(cl.d_at, h_at, sizeof(h_at), cudaMemcpyHostToDevice) == cudaSuccess,
+                          "9F h2d at");
+                }
+                const long long* at_ptr = use_at ? cl.d_at : nullptr;
+                const float* sinks_ptr = use_sinks ? cl.d_sinks : nullptr;
+                const size_t n_out = size_t(rows) * kHeads * kDim;
+                std::vector<float> ref(n_out), got(n_out);
+
+                poison_buf(cl.d_ref, n_out);
+                poison_buf(cl.d_score, kScoreFloats);
+                CHECK(attend_g16_q8_v2_sm89_for_test(cl.d_q, use_at ? 0 : pos, rows, cl.d_score, cl.d_ref, kDim,
+                                                     kHeads, kKv, kScale, st, ring, at_ptr, n_ctx, kScoreFloats,
+                                                     kq, vq, sinks_ptr, false),
+                      tag);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "9F sync ref");
+                CHECK(cudaMemcpy(ref.data(), cl.d_ref, n_out * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "9F d2h ref");
+
+                poison_buf(cl.d_got, n_out);
+                poison_buf(cl.d_score, kScoreFloats);
+                CHECK(attend_g16_q8_v2_sm89_for_test(cl.d_q, use_at ? 0 : pos, rows, cl.d_score, cl.d_got, kDim,
+                                                     kHeads, kKv, kScale, st, ring, at_ptr, n_ctx, kScoreFloats,
+                                                     kq, vq, sinks_ptr, true),
+                      tag);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "9F sync got");
+                if (!checked_state_1 && rows <= 8) {
+                    CHECK(fdec_v2_k64_smem_state_for_test() == 1,
+                          "9F first eager k64 launch must set smem state 1");
+                    checked_state_1 = true;
+                }
+                CHECK(cudaMemcpy(got.data(), cl.d_got, n_out * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "9F d2h got");
+                check_tol(got, ref, outlier, tag, n_ctx, pos, rows, ring, worst_k64, worst_m16);
+            };
+
+            // Full parity matrix: all rows=1..16 at n_ctx=4099, {1,4,8,9,13,16} at n_ctx=32768,
+            // normal (max_abs<=1e-4) + outlier(+-15) (max_abs<=1e-3 && cos>=0.999999 for 114 vs 57 split order),
+            // int8(-128), all 4 (at, sinks) combos on boundary rows {1,8,9,16},
+            // plus ring wraparound (ring=32768, pos=35000, at=nullptr).
+            const int rows_32k[] = {1, 4, 8, 9, 13, 16};
+            for (int ol = 0; ol < 2; ++ol) {
+                const bool outlier = (ol == 1);
+                if (outlier) fill_and_upload(true, 0x99151599ULL);
+                for (int rows = 1; rows <= 16; ++rows) {
+                    const int64_t pos = 4099LL - rows;
+                    check_pair(4099, pos, rows, 0, true, true, outlier, "9F 4099 at+sink parity failed");
+                    if (rows == 1 || rows == 8 || rows == 9 || rows == 16) {
+                        check_pair(4099, pos, rows, 0, true, false, outlier, "9F 4099 at+nosink parity failed");
+                        check_pair(4099, pos, rows, 0, false, true, outlier, "9F 4099 noat+sink parity failed");
+                        check_pair(4099, pos, rows, 0, false, false, outlier, "9F 4099 noat+nosink parity failed");
+                    }
+                }
+                for (int rows : rows_32k) {
+                    const int64_t pos = int64_t(kMaxKv) - rows;
+                    check_pair(kMaxKv, pos, rows, 0, true, true, outlier, "9F 32k at+sink parity failed");
+                    if (rows == 8 || rows == 16) {
+                        check_pair(kMaxKv, pos, rows, 0, true, false, outlier, "9F 32k at+nosink parity failed");
+                        check_pair(kMaxKv, pos, rows, 0, false, true, outlier, "9F 32k noat+sink parity failed");
+                        check_pair(kMaxKv, pos, rows, 0, false, false, outlier, "9F 32k noat+nosink parity failed");
+                    }
+                }
+                // Ring wraparound: ring=32768, pos=35000 (pos+rows > ring), at=nullptr
+                for (int rows : {1, 8, 9, 16}) {
+                    const bool use_sinks = (rows == 1 || rows == 9);
+                    check_pair(kMaxKv, 35000LL, rows, kMaxKv, false, use_sinks, outlier,
+                               "9F ring wraparound parity failed");
+                }
+            }
+
+            // Warm CUDA Graph capture + mutated d_at replay for rows={1, 8, 9, 16} (active data is ol==1 outlier):
+            // capture at 32768-rows, replay at {1 (56 empty splits), 4099, 4131 (partial 2nd sub32), 32768-rows}.
+            set_flash_dec_g16_for_test(1);
+            set_muse_q8_decode_v2_for_test(1);
+            for (int rows : {1, 8, 9, 16}) {
+                const int64_t cap_pos = int64_t(kMaxKv) - rows;
+                const long long h_cap_at[2] = {cap_pos, 0};
+                CHECK(cudaMemcpy(cl.d_at, h_cap_at, sizeof(h_cap_at), cudaMemcpyHostToDevice) == cudaSuccess,
+                      "9F warm-cap h2d at");
+                poison_buf(cl.d_got, out_floats);
+                poison_buf(cl.d_score, kScoreFloats);
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t ge = nullptr;
+                CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal) == cudaSuccess, "9F warm begin capture");
+                attend(cl.d_q, nullptr, nullptr, 0, rows, cl.d_score, rows, cl.d_got, kDim, kHeads, kKv, kScale, st,
+                       0, 0, false, cl.d_at, kMaxKv, kScoreFloats, kq, vq, cl.d_sinks, kScoreFloats);
+                CHECK(cudaStreamEndCapture(st, &gr) == cudaSuccess && gr != nullptr, "9F warm end capture");
+                CHECK(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0) == cudaSuccess && ge != nullptr,
+                      "9F warm instantiate");
+
+                const int64_t replay_positions[] = {1LL, 4099LL, 4131LL, cap_pos};
+                const size_t n_out = size_t(rows) * kHeads * kDim;
+                std::vector<float> ref(n_out), got(n_out);
+                for (int64_t rpos : replay_positions) {
+                    const long long h_rat[2] = {rpos, 0};
+                    CHECK(cudaMemcpy(cl.d_at, h_rat, sizeof(h_rat), cudaMemcpyHostToDevice) == cudaSuccess,
+                          "9F replay h2d at");
+                    poison_buf(cl.d_got, n_out);
+                    poison_buf(cl.d_score, kScoreFloats);
+                    CHECK(cudaGraphLaunch(ge, st) == cudaSuccess, "9F warm graph launch");
+                    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "9F warm graph sync");
+                    CHECK(cudaMemcpy(got.data(), cl.d_got, n_out * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess,
+                          "9F warm d2h got");
+
+                    poison_buf(cl.d_ref, n_out);
+                    poison_buf(cl.d_score, kScoreFloats);
+                    CHECK(attend_g16_q8_v2_sm89_for_test(cl.d_q, 0, rows, cl.d_score, cl.d_ref, kDim, kHeads, kKv,
+                                                         kScale, st, 0, cl.d_at, kMaxKv, kScoreFloats, kq, vq,
+                                                         cl.d_sinks, false),
+                          "9F warm ref launch");
+                    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "9F warm ref sync");
+                    CHECK(cudaMemcpy(ref.data(), cl.d_ref, n_out * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess,
+                          "9F warm d2h ref");
+                    check_tol(got, ref, /*outlier=*/true,
+                              "9F warm CUDA Graph mutated-at replay parity failed", kMaxKv, rpos, rows, 0,
+                              worst_k64, worst_m16);
+                }
+                (void) cudaGraphExecDestroy(ge);
+                (void) cudaGraphDestroy(gr);
+            }
+            CHECK(checked_state_1, "9F k64 smem state=1 assertion was not executed");
+            std::printf("  [9F SM89-24G Q8_DECODE_V2 k64/m16 parity] k64_max=%.3e m16_max=%.3e PASS\n",
+                        worst_k64, worst_m16);
+        }
+    }
+
     // 9E. CUDA Rank 4: STRATA_POLY_MUSE_Q8_DECODE_V2=1 parity vs baseline =0 (<= 1e-4 max_abs, incl. >128-split join_v2)
     {
         int dev = 0, major = 0;
@@ -2583,6 +2907,7 @@ void test_prefill_scratch_dirty_and_throttle(const std::string& tmp) {
                         can_test_long ? 1 : 0, worst_v2);
         }
     }
+
 #endif
 }
 

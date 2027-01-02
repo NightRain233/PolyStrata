@@ -217,6 +217,16 @@ bool try_attend_g16_muse(const float* q, const uint16_t* kcache, const uint16_t*
                          int window, int ring, bool whole, const long long* at, int room, size_t score_floats,
                          Kvq8 kq8, Kvq8 vq8, const float* sinks, float* ml_out);
 
+/// Test-only direct launcher comparing the stock Q8_0 decode v2 kernel (`use_k64_m16=false`) against the
+/// SM89-24G KEYS=64 / single-read M=16 Q8_0 decode v2 kernels (`use_k64_m16=true`, 57 splits).
+bool attend_g16_q8_v2_sm89_for_test(const float* q, int64_t pos, int rows, float* score, float* out, int dim,
+                                    int n_head, int kv_heads, float scale, void* stream, int ring,
+                                    const long long* at, int room, size_t score_floats, Kvq8 kq8, Kvq8 vq8,
+                                    const float* sinks, bool use_k64_m16);
+
+/// Read-only test query for the current device's k64 dynamic SMEM initialization state (0=cold, 1=ready, -1=disabled).
+int fdec_v2_k64_smem_state_for_test() noexcept;
+
 /// Thin dispatch hook called from `kernels.cu::attend_batch()` for G=16 D=128 Flash128 V2 / Flash128 G16 (FP16 & Q8_0).
 /// Returns true if handled; false falls back to `kernels.cu`'s stock path unchanged.
 bool try_attend_batch_flash128_muse(const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos,
@@ -266,6 +276,11 @@ inline bool try_attend_g16_muse(const float*, const uint16_t*, const uint16_t*, 
                                 const float*, float*) {
     return false;
 }
+inline bool attend_g16_q8_v2_sm89_for_test(const float*, int64_t, int, float*, float*, int, int, int, float, void*,
+                                           int, const long long*, int, size_t, Kvq8, Kvq8, const float*, bool) {
+    return false;
+}
+inline int fdec_v2_k64_smem_state_for_test() noexcept { return 0; }
 inline bool try_attend_batch_flash128_muse(const float*, const uint16_t*, const uint16_t*, int64_t, int, float*, int,
                                            int, int, float, void*, int, int, Kvq8, Kvq8, const float*) {
     return false;
