@@ -51,17 +51,14 @@ inline bool muse_batch_df2_flag_on() noexcept {
 inline int muse_batch_df2_max_c() noexcept {
     const int ov = metal_muse_batch_df2_max_c_override_slot().load(std::memory_order_relaxed);
     if (ov >= 0) return (ov == 0) ? 0 : std::clamp(ov, 1, DFlash2Drafter::kMaxBatchSlots);
-    const int env_c = poly::metal_muse_batch_df2_env_max_c();
-    if (env_c > 0) return std::clamp(env_c, 1, DFlash2Drafter::kMaxBatchSlots);
-    return 8;
+    return std::clamp(poly::metal_muse_batch_df2_resolved_max_c(), 0, DFlash2Drafter::kMaxBatchSlots);
 }
 
 inline int muse_batch_df2_max_r() noexcept {
     const int ov = metal_muse_batch_df2_max_r_override_slot().load(std::memory_order_relaxed);
     if (ov >= 0) return std::clamp(ov, 16, 64);
-    const int env_r = poly::metal_muse_batch_df2_env_max_r();
-    if (env_r > 0) return std::clamp(env_r, 16, 64);
-    return 64;
+    const int r = poly::metal_muse_batch_df2_resolved_max_r();
+    return (r > 0) ? std::clamp(r, 16, 64) : 64;
 }
 
 inline int muse_batch_df2_max_w() noexcept {

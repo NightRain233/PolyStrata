@@ -334,6 +334,7 @@ int test_q4k_n16_pro_r17_32_routing() {
 
     const auto pro_20c_64g    = make_topo(true,  false, 17, 20,  64);
     const auto ultra_64c_256g = make_topo(true,  false, 17, 64, 256);
+    const auto ultra_48c_64g  = make_topo(true,  false, 17, 48,  64);
     const auto m5_10c_16g     = make_topo(true,  false, 17, 10,  16);
     const auto max_32c_64g    = make_topo(true,  false, 17, 32,  64);
     const auto pro_20c_48g    = make_topo(true,  false, 17, 20,  48);
@@ -349,6 +350,9 @@ int test_q4k_n16_pro_r17_32_routing() {
 
     auto pick = [](const md::MetalHwTopo& t, bool w4, const Shape& sh, int R, int* base = nullptr) {
         return md::dense_a10_q4k_n16_pick_mul_many_kid(t, w4, sh.count, sh.ni, sh.total_no, R, base);
+    };
+    auto pick_gu = [](const md::MetalHwTopo& t, bool w4, int R, int* base = nullptr) {
+        return md::dense_a10_q4k_n16_pick_gu_swiglu_kid(t, w4, 6656, 19968, R, base);
     };
 
     // 1. Apple10 Pro (20c 64G): R=17..32 -> k4_fast (13) for qkvg/wo/ffn_down, k2 (12) for lm_head, k8 (6) for wkv;
@@ -371,7 +375,8 @@ int test_q4k_n16_pro_r17_32_routing() {
     expect(pick(pro_20c_64g, true, kDown, 48) ==  7, "Pro R=48 ffn_down must stay base kid=7");
     expect(pick(pro_20c_64g, true, kWkv,  48) ==  5, "Pro R=48 wkv must stay base kid=5");
 
-    // 2. Apple10 Ultra (64c 256G): strictly byte-identical to origin/main (wo R=24 -> 14, R=32 -> 13, head -> 12).
+    // 2. Apple10 Ultra (64c 256G): GEMM routing and GU R<=32 stay byte-identical;
+    //    GU R=33..64 routes to gu_32x16_k64_kh2 (kid=7) when w4=true and falls back to base kid=3 when w4=false.
     for (int R : {17, 24, 28, 32}) {
         expect(pick(ultra_64c_256g, true, kQkvg, R) == 13, "Ultra R=17..32 qkvg must stay kid=13");
         expect(pick(ultra_64c_256g, true, kDown, R) == 13, "Ultra R=17..32 ffn_down must stay kid=13");
@@ -379,9 +384,34 @@ int test_q4k_n16_pro_r17_32_routing() {
         expect(pick(ultra_64c_256g, true, kHead, R) == 12, "Ultra R=17..32 lm_head must stay kid=12");
         expect(pick(ultra_64c_256g, true, kWkv,  R) ==  6, "Ultra R=17..32 wkv must stay kid=6");
     }
+    for (int R : {33, 48, 64}) {
+        expect(pick(ultra_64c_256g, true, kQkvg, R) == 7, "Ultra R=33..64 qkvg must stay base kid=7");
+        expect(pick(ultra_64c_256g, true, kWo,   R) == 7, "Ultra R=33..64 wo must stay base kid=7");
+        expect(pick(ultra_64c_256g, true, kDown, R) == 7, "Ultra R=33..64 ffn_down must stay base kid=7");
+        expect(pick(ultra_64c_256g, true, kHead, R) == 7, "Ultra R=33..64 lm_head must stay base kid=7");
+        expect(pick(ultra_64c_256g, true, kWkv,  R) == 5, "Ultra R=33..64 wkv must stay base kid=5");
+    }
+    expect(pick_gu(ultra_64c_256g, true, 1) == 1, "Ultra GU R=1 must stay kid=1");
+    for (int R : {2, 8, 12}) {
+        expect(pick_gu(ultra_64c_256g, true, R) == 2, "Ultra GU R=2..12 must stay base kid=2");
+    }
+    for (int R : {13, 16}) {
+        expect(pick_gu(ultra_64c_256g, true, R) == 4, "Ultra GU R=13..16 must stay kid=4");
+    }
+    for (int R : {17, 24, 28, 32}) {
+        expect(pick_gu(ultra_64c_256g, true, R) == 5, "Ultra GU R=17..32 must stay kid=5");
+    }
+    for (int R : {33, 47, 48, 63, 64}) {
+        int base_on = -1;
+        int base_off = -1;
+        expect(pick_gu(ultra_64c_256g, true,  R, &base_on)  == 7 && base_on  == 3,
+               "Ultra GU R=33..64 w4=true must select kid=7 with base_kid=3");
+        expect(pick_gu(ultra_64c_256g, false, R, &base_off) == 3 && base_off == 3,
+               "Ultra GU R=33..64 w4=false must fall back to base_kid=3");
+    }
 
-    // 3. Unmeasured Apple10 (10c 16G, 32c 64G, 20c 48G): default W4 OFF; forced W4=1 stays pre-P2 Wave 5A.
-    for (const auto& un : {m5_10c_16g, max_32c_64g, pro_20c_48g}) {
+    // 3. Unmeasured Apple10 (48c 64G, 10c 16G, 32c 64G, 20c 48G): default W4 OFF; forced W4=1 stays pre-P2 Wave 5A.
+    for (const auto& un : {ultra_48c_64g, m5_10c_16g, max_32c_64g, pro_20c_48g}) {
         expect(!md::metal_tier_defaults(un, true, false, true).muse_q4k_w4,
                "Unmeasured Apple10 must keep default muse_q4k_w4=false");
         for (int R : {17, 24, 28, 32}) {
@@ -392,22 +422,33 @@ int test_q4k_n16_pro_r17_32_routing() {
             expect(pick(un, true, kHead, R) == 12,        "Unmeasured Apple10 lm_head must stay kid=12");
             expect(pick(un, true, kWkv,  R) ==  6,        "Unmeasured Apple10 wkv must stay kid=6");
         }
+        for (int R : {17, 24, 28, 32, 33, 48, 64}) {
+            int base = -1;
+            expect(pick_gu(un, false, R, &base) == 3 && base == 3,
+                   "Unmeasured Apple10 GU w4=false must return base_kid=3");
+            expect(pick_gu(un, true,  R) == 5,
+                   "Unmeasured Apple10 GU forced w4=true must stay pre-P2 Wave 5A kid=5 (no kid=7 leakage)");
+        }
     }
 
     // 4. Apple9 (M4 10c 16G) & Apple11 (gen=18): always base_kid even under forced w4=true.
     for (const auto& other : {m4_10c_16g, a11_64c_256g}) {
         expect(!md::metal_tier_defaults(other, true, false, true).muse_q4k_w4,
                "Apple9/Apple11 must keep default muse_q4k_w4=false");
-        for (int R : {17, 24, 28, 32, 48}) {
+        for (int R : {17, 24, 28, 32, 33, 48, 64}) {
             for (const Shape& sh : {kQkvg, kWo, kDown, kHead, kWkv}) {
                 int base = -1;
                 expect(pick(other, true, sh, R, &base) == base,
                        "Apple9/Apple11 must return base_kid even when w4=true");
             }
+            int gu_base = -1;
+            expect(pick_gu(other, true, R, &gu_base) == gu_base && gu_base == 3,
+                   "Apple9/Apple11 GU must return base_kid even when w4=true");
         }
     }
 
-    std::printf("Section 7A-2 (TileQ4K_N16 Apple10 Pro R=17..32 topology-pinning policy): %s\n", bad ? "FAIL" : "OK");
+    std::printf("Section 7A-2 (TileQ4K_N16 Pro R=17..32 & Ultra GU R=33..64 topology-pinning policy): %s\n",
+                bad ? "FAIL" : "OK");
     return bad;
 }
 
@@ -1306,9 +1347,9 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
     }
 
     // 7C-4. Production auto-router coverage with STRATA_METAL_MUSE_Q4K_W4=1 across all routing branches
-    //       (Pro 20c !is_ultra up to R=64 with Proposal 2 routing; Ultra 64c is_ultra byte-identical to cb15eb418),
-    //       plus multi-m_tile (tg.z > 0) OOB canary checks for kid=12 (rw_32x16_k64_k2) and gu kid in {5, 7}
-    //       at R={48, 49, 64}.
+    //       (Pro 20c !is_ultra up to R=64 with Proposal 2 routing; Ultra 64c is_ultra with GU R=33..64 -> kid=7
+    //       and GEMM / R<=32 unchanged), plus multi-m_tile (tg.z > 0) OOB canary checks for kid=12
+    //       (rw_32x16_k64_k2) and gu kid in {5, 7} at R={48, 49, 64}.
     {
         struct ScopedAutoTopoReset {
             ~ScopedAutoTopoReset() { md::set_hw_topo_override_for_test(nullptr); }
@@ -1602,6 +1643,116 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
                                     gu_kid, oc.name, R, st_ref.rel_l2, st_b.rel_l2, st_b.cos_sim, st_ref.nonfin, oob);
                         ++bad;
                     }
+                }
+            }
+        }
+    }
+
+    // 7C-6. Live Apple10 Ultra R={33, 48, 64} GU+SwiGLU dispatch parity:
+    //       verifies metal_dense_a10_q4k_n16_gu_swiglu_f16 (w4_candidate + picker) actually reaches
+    //       kid=7 (bit-identical to explicit kid=7, matching FP64 reference, zero OOB canary clobber),
+    //       and falls back cleanly to base kid=3 when muse_q4k_w4 override is 0.
+    if (md::hw_topo().is_apple10 && p::metal_dense_a10_q4k_n16_pipelines_ready()) {
+        struct ScopedUltraGuReset {
+            ~ScopedUltraGuReset() {
+                md::set_hw_topo_override_for_test(nullptr);
+                p::metal_muse_q4k_w4_set_override(-1);
+            }
+        } ultra_gu_guard;
+
+        md::MetalHwTopo ultra_64c_256g = md::hw_topo();
+        ultra_64c_256g.is_apple10 = true;
+        ultra_64c_256g.is_apple11 = false;
+        ultra_64c_256g.gpu_gen = 17;
+        ultra_64c_256g.gpu_cores = 64;
+        ultra_64c_256g.host_ram_bytes = uint64_t(256) << 30;
+        md::set_hw_topo_override_for_test(&ultra_64c_256g);
+
+        constexpr int ni = 6656, n_ff = 1024;
+        constexpr int kGuardRows = 4;
+        constexpr uint16_t kF16Canary = 0xBEEFu;
+        QuantMatrixQ4kN16 wg, wu;
+        wg.init(ni, n_ff, 512, rng);
+        wu.init(ni, n_ff, 512, rng);
+        auto h_x_f16 = f32_to_f16_vec(rand_f32(64u * size_t(ni), rng, -0.15f, 0.15f));
+        auto h_x_ref = f16_to_f32_vec(h_x_f16);
+        Buffer d_xh(h_x_f16.size() * sizeof(uint16_t));
+        d_xh.put(h_x_f16.data(), h_x_f16.size() * sizeof(uint16_t));
+
+        const size_t max_el = size_t(64 + kGuardRows) * size_t(n_ff);
+        std::vector<uint16_t> canary_pat(max_el, kF16Canary);
+        Buffer d_out_live(max_el * sizeof(uint16_t));
+        Buffer d_out_exp7(64u * size_t(n_ff) * sizeof(uint16_t));
+        Buffer d_out_off(max_el * sizeof(uint16_t));
+        Buffer d_out_exp3(64u * size_t(n_ff) * sizeof(uint16_t));
+
+        for (int R : {33, 48, 64}) {
+            const size_t active_el = size_t(R) * size_t(n_ff);
+            const size_t total_el = size_t(R + kGuardRows) * size_t(n_ff);
+            auto rg = wg.base.ref_gemm_f64(h_x_ref, R, 1.0f);
+            auto ru = wu.base.ref_gemm_f64(h_x_ref, R, 1.0f);
+            std::vector<double> ref_swi(active_el);
+            for (size_t i = 0; i < active_el; ++i) {
+                const double gv = rg[i];
+                const double sig = (gv > -80.0) ? (gv / (1.0 + std::exp(-gv))) : 0.0;
+                ref_swi[i] = std::clamp(sig * ru[i], -65504.0, 65504.0);
+            }
+
+            // (a) W4 ON -> live entry must match FP64 reference and be bit-identical to explicit kid=7.
+            p::metal_muse_q4k_w4_set_override(1);
+            d_out_live.put(canary_pat.data(), total_el * sizeof(uint16_t));
+            ck(g::memset_async(d_out_exp7.ptr, 0xFF, active_el * sizeof(uint16_t), s));
+            if (!p::metal_dense_a10_q4k_n16_gu_swiglu_f16(
+                    wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_out_live.ptr, ni, n_ff, R, s) ||
+                !md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(
+                    wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_out_exp7.ptr, ni, n_ff, R, /*kernel_id=*/7, s)) {
+                std::printf("FAIL 7C-6 Ultra w4=1 launch R=%d\n", R);
+                ++bad;
+            } else {
+                ck(g::stream_synchronize(s));
+                auto raw_live_all = d_out_live.read<uint16_t>(total_el);
+                auto raw_exp7 = d_out_exp7.read<uint16_t>(active_el);
+                int oob = 0;
+                for (size_t i = active_el; i < total_el; ++i) {
+                    if (raw_live_all[i] != kF16Canary) ++oob;
+                }
+                std::vector<uint16_t> raw_live(raw_live_all.begin(), raw_live_all.begin() + ptrdiff_t(active_el));
+                const bool bit_exact_kid7 = (raw_live == raw_exp7);
+                auto got = f16_to_f32_vec(raw_live);
+                auto st = compute_stats(got.data(), ref_swi.data(), active_el);
+                if (!bit_exact_kid7 || oob != 0 || st.nonfin != 0 || st.rel_l2 > 2e-3 || st.cos_sim < 0.99999) {
+                    std::printf("FAIL 7C-6 Ultra w4=1 R=%d: bit_exact_kid7=%d oob=%d nonfin=%d rel=%.4g cos=%.7f\n",
+                                R, int(bit_exact_kid7), oob, st.nonfin, st.rel_l2, st.cos_sim);
+                    ++bad;
+                }
+            }
+
+            // (b) W4 OFF -> live entry must fall back cleanly to base kid=3 and match FP64 reference.
+            p::metal_muse_q4k_w4_set_override(0);
+            d_out_off.put(canary_pat.data(), total_el * sizeof(uint16_t));
+            ck(g::memset_async(d_out_exp3.ptr, 0xFF, active_el * sizeof(uint16_t), s));
+            if (!p::metal_dense_a10_q4k_n16_gu_swiglu_f16(
+                    wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_out_off.ptr, ni, n_ff, R, s) ||
+                !md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(
+                    wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_out_exp3.ptr, ni, n_ff, R, /*kernel_id=*/3, s)) {
+                std::printf("FAIL 7C-6 Ultra w4=0 launch R=%d\n", R);
+                ++bad;
+            } else {
+                ck(g::stream_synchronize(s));
+                auto raw_off_all = d_out_off.read<uint16_t>(total_el);
+                auto raw_exp3 = d_out_exp3.read<uint16_t>(active_el);
+                int oob = 0;
+                for (size_t i = active_el; i < total_el; ++i) {
+                    if (raw_off_all[i] != kF16Canary) ++oob;
+                }
+                std::vector<uint16_t> raw_off(raw_off_all.begin(), raw_off_all.begin() + ptrdiff_t(active_el));
+                const bool bit_exact_kid3 = (raw_off == raw_exp3);
+                auto got = f16_to_f32_vec(raw_off);
+                auto st = compute_stats(got.data(), ref_swi.data(), active_el);
+                if (!bit_exact_kid3 || oob != 0 || st.nonfin != 0 || st.rel_l2 > 2e-3 || st.cos_sim < 0.99999) {
+                    std::printf("FAIL 7C-6 Ultra w4=0 R=%d: bit_exact_kid3=%d oob=%d nonfin=%d rel=%.4g cos=%.7f\n",
+                                R, int(bit_exact_kid3), oob, st.nonfin, st.rel_l2, st.cos_sim);
+                    ++bad;
                 }
             }
         }

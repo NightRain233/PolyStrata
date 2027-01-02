@@ -2096,16 +2096,18 @@ int test_q8_v3_v1_tier_routing_and_splits() {
         return t;
     };
 
-    const auto pro_20c_64g   = make_topo(true,  false, 17, 20,  64);
-    const auto pro_20c_48g   = make_topo(true,  false, 17, 20,  48);
-    const auto ultra_64c_256 = make_topo(true,  false, 17, 64, 256);
-    const auto m5_10c_16g    = make_topo(true,  false, 17, 10,  16);
-    const auto m5_8c_16g     = make_topo(true,  false, 17,  8,  16);
-    const auto max_32c_64g   = make_topo(true,  false, 17, 32,  64);
-    const auto max_36c_128g  = make_topo(true,  false, 17, 36, 128);
-    const auto apple11_20c   = make_topo(true,  true,  18, 20,  64);
-    const auto m3_10c_24g    = make_topo(false, false, 15, 10,  24);
-    const auto m4_10c_16g    = make_topo(false, false, 16, 10,  16);
+    const auto pro_20c_64g      = make_topo(true,  false, 17, 20,  64);
+    const auto pro_20c_48g      = make_topo(true,  false, 17, 20,  48);
+    const auto ultra_64c_256    = make_topo(true,  false, 17, 64, 256);
+    const auto ultra_48c_64g    = make_topo(true,  false, 17, 48,  64);
+    const auto m5_10c_16g       = make_topo(true,  false, 17, 10,  16);
+    const auto m5_8c_16g        = make_topo(true,  false, 17,  8,  16);
+    const auto max_32c_64g      = make_topo(true,  false, 17, 32,  64);
+    const auto max_36c_128g     = make_topo(true,  false, 17, 36, 128);
+    const auto apple11_20c      = make_topo(true,  true,  18, 20,  64);
+    const auto apple11_64c_256g = make_topo(true,  true,  18, 64, 256);
+    const auto m3_10c_24g       = make_topo(false, false, 15, 10,  24);
+    const auto m4_10c_16g       = make_topo(false, false, 16, 10,  16);
 
     auto chk_cow = [&](const char* lbl, const md::MetalHwTopo& topo, bool autotune, bool force_m3,
                        p::MuseKvFmt fmt, bool devq, int gqa, int q_tiles, int64_t pfx_len, int max_s,
@@ -2146,10 +2148,8 @@ int test_q8_v3_v1_tier_routing_and_splits() {
     };
 
     constexpr auto kCowBase = p::MuseCowPfxQ8Kernel::Baseline_64x64;
-    constexpr auto kCowV1   = p::MuseCowPfxQ8Kernel::V1_64x64_PrefetchV;
     constexpr auto kCowV4   = p::MuseCowPfxQ8Kernel::V4_64x32_RegSm;
     constexpr auto kSolBase = p::SoloAttnQ8DevqKernel::Baseline_64x64;
-    constexpr auto kSolV1   = p::SoloAttnQ8DevqKernel::V1_64x64_PrefetchV;
     constexpr auto kSolV4   = p::SoloAttnQ8DevqKernel::V4_64x32_RegSm;
     constexpr auto kSwaBase = p::MuseBatchNonCowQ8Kernel::Baseline;
     constexpr auto kSwaV4   = p::MuseBatchNonCowQ8Kernel::V4_64x32_RegSm;
@@ -2169,14 +2169,23 @@ int test_q8_v3_v1_tier_routing_and_splits() {
     chk_swa("pro20_swa_4x_m8",    pro_20c_64g,   true,  false, kQ8, true,  16,  4, 128, 2051, 32, kSwaV4, 2, 128,  5);
     chk_swa("pro20_swa_k1024",    pro_20c_64g,   true,  false, kQ8, true,  16,  4,  64, 1024, 32, kSwaV4, 1,  64,  8);
 
-    // 2) Verified Apple10 Ultra 64c/256G -> V1_64x64_PrefetchV (CoW/Solo unchanged) & Baseline (Batched SWA unchanged)
-    chk_cow("ultra64_4x32k",      ultra_64c_256, true,  false, kQ8, true,  16, 6, 26410, 32, kCowV1,   16);
-    chk_cow("ultra64_8x32k",      ultra_64c_256, true,  false, kQ8, true,  16, 8, 26410, 32, kCowV1,   16);
-    chk_cow("ultra64_small_qt2",  ultra_64c_256, true,  false, kQ8, true,  16, 2, 26410, 32, kCowV1,   32);
-    chk_solo("ultra64_solo32k",   ultra_64c_256, true,  false,                 3, 16, 26410, 63, kSolV1, 24);
-    chk_swa("ultra64_swa_8x32k",  ultra_64c_256, true,  false, kQ8, true,  16,  8,  64, 2051, 32, kSwaBase, 0, 0,  1);
+    // 2) Verified Apple10 Ultra 64c/256G -> V4_64x32_RegSm (CoW, Solo Global, Batched SWA m_tot >= 32; m_tot < 32 stays Baseline)
+    chk_cow("ultra64_4x32k",               ultra_64c_256, true,  false, kQ8, true,  16,  6, 26410, 32, kCowV4,   16);
+    chk_cow("ultra64_8x32k",               ultra_64c_256, true,  false, kQ8, true,  16,  8, 26410, 32, kCowV4,   16);
+    chk_cow("ultra64_16x32k_R16",          ultra_64c_256, true,  false, kQ8, true,  16,  4, 26410, 32, kCowV4,   32);
+    chk_cow("ultra64_16x32k_R48",          ultra_64c_256, true,  false, kQ8, true,  16, 12, 26410, 32, kCowV4,   10);
+    chk_cow("ultra64_small_qt2",           ultra_64c_256, true,  false, kQ8, true,  16,  2, 26410, 32, kCowV4,   32);
+    chk_solo("ultra64_solo32k",            ultra_64c_256, true,  false,                  3, 16, 26410, 63, kSolV4, 32);
+    chk_solo("ultra64_solo32k_R16",        ultra_64c_256, true,  false,                  4, 16, 26410, 63, kSolV4, 24);
+    chk_solo("ultra64_solo32k_R8",         ultra_64c_256, true,  false,                  2, 16, 26410, 63, kSolV4, 32);
+    chk_swa("ultra64_swa_4x32k",           ultra_64c_256, true,  false, kQ8, true,  16,  4,  96, 2051, 32, kSwaV4,   2, 128, 16);
+    chk_swa("ultra64_swa_8x32k",           ultra_64c_256, true,  false, kQ8, true,  16,  8,  64, 2051, 32, kSwaV4,   1,  64, 16);
+    chk_swa("ultra64_swa_16x32k_w2",       ultra_64c_256, true,  false, kQ8, true,  16, 16,  32, 2051, 32, kSwaV4,   1,  64,  8);
+    chk_swa("ultra64_swa_16x32k_w3",       ultra_64c_256, true,  false, kQ8, true,  16, 16,  48, 2051, 32, kSwaV4,   1,  64,  8);
+    chk_swa("ultra64_swa_16x32k_w1_guard", ultra_64c_256, true,  false, kQ8, true,  16, 16,  16, 2051, 32, kSwaBase, 0,   0,  1);
+    chk_swa("ultra64_swa_64x4k_guard",     ultra_64c_256, true,  false, kQ8, true,  16, 64,  16, 2051, 32, kSwaBase, 0,   0,  1);
 
-    // 3) Unmeasured tiers (10c/16G, 8c/16G, 20c/48G, 32c/64G, 36c/128G, Apple11, M3, M4) MUST stay byte-identical
+    // 3) Unmeasured tiers (10c/16G, 8c/16G, 20c/48G, 48c/64G, 32c/64G, 36c/128G, Apple11, M3, M4) MUST stay byte-identical
     chk_cow("m5_10c_16g_4x32k",   m5_10c_16g,    true,  false, kQ8, true,  16, 6, 26410, 32, kCowBase, 22);
     chk_cow("m5_10c_16g_8x32k",   m5_10c_16g,    true,  false, kQ8, true,  16, 8, 26410, 32, kCowBase, 16);
     chk_solo("m5_10c_16g_solo",   m5_10c_16g,    true,  false,                 3, 16, 26410, 63, kSolBase, 7);
@@ -2186,6 +2195,9 @@ int test_q8_v3_v1_tier_routing_and_splits() {
     chk_cow("pro20_48g_4x32k",    pro_20c_48g,   true,  false, kQ8, true,  16, 6, 26410, 32, kCowBase, 22);
     chk_solo("pro20_48g_solo",    pro_20c_48g,   true,  false,                 3, 16, 26410, 63, kSolBase, 14);
     chk_swa("pro20_48g_swa",      pro_20c_48g,   true,  false, kQ8, true,  16,  8,  64, 2051, 32, kSwaBase, 0, 0,  1);
+    chk_cow("ultra48_64g_4x32k",  ultra_48c_64g, true,  false, kQ8, true,  16, 6, 26410, 32, kCowBase, 22);
+    chk_solo("ultra48_64g_solo",  ultra_48c_64g, true,  false,                 3, 16, 26410, 63, kSolBase, 32);
+    chk_swa("ultra48_64g_swa",    ultra_48c_64g, true,  false, kQ8, true,  16,  8,  64, 2051, 32, kSwaBase, 0, 0,  1);
     chk_cow("max32c_64g_4x32k",   max_32c_64g,   true,  false, kQ8, true,  16, 6, 26410, 32, kCowBase, 22);
     chk_solo("max32c_64g_solo",   max_32c_64g,   true,  false,                 3, 16, 26410, 63, kSolBase, 22);
     chk_swa("max32c_64g_swa",     max_32c_64g,   true,  false, kQ8, true,  16,  8,  64, 2051, 32, kSwaBase, 0, 0,  1);
@@ -2195,6 +2207,9 @@ int test_q8_v3_v1_tier_routing_and_splits() {
     chk_cow("apple11_4x32k",      apple11_20c,   true,  false, kQ8, true,  16, 6, 26410, 32, kCowBase, 22);
     chk_solo("apple11_solo",      apple11_20c,   true,  false,                 3, 16, 26410, 63, kSolBase, 14);
     chk_swa("apple11_swa",        apple11_20c,   true,  false, kQ8, true,  16,  8,  64, 2051, 32, kSwaBase, 0, 0,  1);
+    chk_cow("apple11_64c_4x32k",  apple11_64c_256g, true, false, kQ8, true, 16, 6, 26410, 32, kCowBase, 22);
+    chk_solo("apple11_64c_solo",  apple11_64c_256g, true, false,                3, 16, 26410, 63, kSolBase, 40);
+    chk_swa("apple11_64c_swa",    apple11_64c_256g, true, false, kQ8, true, 16, 8,  64, 2051, 32, kSwaBase, 0, 0,  1);
     chk_cow("m3_10c_24g_4x32k",   m3_10c_24g,    true,  false, kQ8, true,  16, 6, 26410, 32, kCowBase, 22);
     chk_solo("m3_10c_24g_solo",   m3_10c_24g,    true,  false,                 3, 16, 26410, 63, kSolBase, 7);
     chk_swa("m3_10c_24g_swa",     m3_10c_24g,    true,  false, kQ8, true,  16,  8,  64, 2051, 32, kSwaBase, 0, 0,  1);
@@ -2214,6 +2229,8 @@ int test_q8_v3_v1_tier_routing_and_splits() {
     chk_cow("ultra64_fm3_4x32k",  ultra_64c_256, true,  true,  kQ8, true,  16, 6, 26410, 32, kCowBase, 22);
     chk_solo("ultra64_auto0_solo",ultra_64c_256, false, false,                 3, 16, 26410, 63, kSolBase, 40);
     chk_solo("ultra64_fm3_solo",  ultra_64c_256, true,  true,                  3, 16, 26410, 63, kSolBase, 40);
+    chk_swa("ultra64_auto0_swa",  ultra_64c_256, false, false, kQ8, true,  16, 8,  64, 2051, 32, kSwaBase, 0, 0,  1);
+    chk_swa("ultra64_fm3_swa",    ultra_64c_256, true,  true,  kQ8, true,  16, 8,  64, 2051, 32, kSwaBase, 0, 0,  1);
 
     // 5) Non-GQA-16, non-Q8_0, !devq, and shape/qpack boundaries MUST stay baseline with zero leakage
     chk_cow("pro20_fp16",         pro_20c_64g,   true,  false, p::MuseKvFmt::Fp16,  true,  16, 6, 26410, 32, kCowBase, 22);
@@ -2221,7 +2238,6 @@ int test_q8_v3_v1_tier_routing_and_splits() {
     chk_cow("pro20_non_devq",     pro_20c_64g,   true,  false, kQ8,                 false, 16, 6, 26410, 32, kCowBase, 22);
     chk_cow("pro20_gqa8",         pro_20c_64g,   true,  false, kQ8,                 true,   8, 6, 26410, 32, kCowBase, 22);
     chk_solo("pro20_gqa8_solo",   pro_20c_64g,   true,  false,                              3,  8, 26410, 63, kSolBase, 14);
-    chk_solo("ultra64_gqa8_solo", ultra_64c_256, true,  false,                              3,  8, 26410, 63, kSolBase, 40);
     chk_swa("pro20_swa_fp16",     pro_20c_64g,   true,  false, p::MuseKvFmt::Fp16,  true,  16,  8,  64, 2051, 32, kSwaBase, 0, 0, 1);
     chk_swa("pro20_swa_nvfp4",    pro_20c_64g,   true,  false, p::MuseKvFmt::Nvfp4, true,  16,  8,  64, 2051, 32, kSwaBase, 0, 0, 1);
     chk_swa("pro20_swa_nodevq",   pro_20c_64g,   true,  false, kQ8,                 false, 16,  8,  64, 2051, 32, kSwaBase, 0, 0, 1);
@@ -2230,6 +2246,18 @@ int test_q8_v3_v1_tier_routing_and_splits() {
     chk_swa("pro20_swa_m48",      pro_20c_64g,   true,  false, kQ8,                 true,  16,  8,  48, 2051, 32, kSwaBase, 0, 0, 1);
     chk_swa("pro20_swa_k1023",    pro_20c_64g,   true,  false, kQ8,                 true,  16,  8,  64, 1023, 32, kSwaBase, 0, 0, 1);
     chk_swa("pro20_swa_qpack_ov", pro_20c_64g,   true,  false, kQ8,                 true,  16, 64, 256, 2051, 32, kSwaBase, 0, 0, 1);
+    chk_cow("ultra64_fp16",       ultra_64c_256, true,  false, p::MuseKvFmt::Fp16,  true,  16, 6, 26410, 32, kCowBase, 22);
+    chk_cow("ultra64_nvfp4",      ultra_64c_256, true,  false, p::MuseKvFmt::Nvfp4, true,  16, 6, 26410, 32, kCowBase, 22);
+    chk_cow("ultra64_non_devq",   ultra_64c_256, true,  false, kQ8,                 false, 16, 6, 26410, 32, kCowBase, 22);
+    chk_cow("ultra64_gqa8",       ultra_64c_256, true,  false, kQ8,                 true,   8, 6, 26410, 32, kCowBase, 22);
+    chk_solo("ultra64_gqa8_solo", ultra_64c_256, true,  false,                              3,  8, 26410, 63, kSolBase, 40);
+    chk_swa("ultra64_swa_fp16",   ultra_64c_256, true,  false, p::MuseKvFmt::Fp16,  true,  16,  8,  64, 2051, 32, kSwaBase, 0, 0, 1);
+    chk_swa("ultra64_swa_nvfp4",  ultra_64c_256, true,  false, p::MuseKvFmt::Nvfp4, true,  16,  8,  64, 2051, 32, kSwaBase, 0, 0, 1);
+    chk_swa("ultra64_swa_nodevq", ultra_64c_256, true,  false, kQ8,                 false, 16,  8,  64, 2051, 32, kSwaBase, 0, 0, 1);
+    chk_swa("ultra64_swa_gqa8",   ultra_64c_256, true,  false, kQ8,                 true,   8,  8,  64, 2051, 32, kSwaBase, 0, 0, 1);
+    chk_swa("ultra64_swa_1slot",  ultra_64c_256, true,  false, kQ8,                 true,  16,  1,  64, 2051, 32, kSwaBase, 0, 0, 1);
+    chk_swa("ultra64_swa_k1023",  ultra_64c_256, true,  false, kQ8,                 true,  16,  8,  64, 1023, 32, kSwaBase, 0, 0, 1);
+    chk_swa("ultra64_swa_qpack_ov", ultra_64c_256, true, false, kQ8,                true,  16, 64, 256, 2051, 32, kSwaBase, 0, 0, 1);
 
     if (p::muse_attn_q8_v3_pipelines_probed() || p::attn_q8_mpp_v3_pipelines_probed() ||
         p::muse_attn_q8_v4_pipelines_probed()) {
@@ -2237,7 +2265,7 @@ int test_q8_v3_v1_tier_routing_and_splits() {
         ++bad;
     }
     if (bad == 0) {
-        std::printf("PASS q8_v3_v1_tier_routing_and_splits: Pro20(V4)/Ultra64(V1)/M5-16G/Pro48G/Max32/36/Apple11/M3/M4/AUTOTUNE=0/FORCE_M3=1 exact\n");
+        std::printf("PASS q8_v3_v1_tier_routing_and_splits: Pro20(V4)/Ultra64(V4)/M5-16G/Pro48G/Max32/36/Apple11/M3/M4/AUTOTUNE=0/FORCE_M3=1 exact\n");
     }
     return bad;
 }
@@ -2264,28 +2292,111 @@ int test_q8_v4_warm_preprobe_contract() {
         ++bad;
     }
 
-    md::MetalHwTopo fake_pro = md::hw_topo();
-    fake_pro.is_apple10 = true;
-    fake_pro.is_apple11 = false;
-    fake_pro.gpu_gen = 17;
-    fake_pro.gpu_cores = 20;
-    fake_pro.host_ram_bytes = uint64_t(64) << 30;
-    md::set_hw_topo_override_for_test(&fake_pro);
-    md::set_metal_autotune_override_for_test(1);
-    md::set_metal_force_m3_override_for_test(0);
+    auto make_topo = [](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+        md::MetalHwTopo t = md::hw_topo();
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib << 30;
+        return t;
+    };
+    const auto pro_20c_64g      = make_topo(true,  false, 17, 20,  64);
+    const auto pro_20c_48g      = make_topo(true,  false, 17, 20,  48);
+    const auto ultra_64c_256    = make_topo(true,  false, 17, 64, 256);
+    const auto ultra_48c_64g    = make_topo(true,  false, 17, 48,  64);
+    const auto m5_10c_16g       = make_topo(true,  false, 17, 10,  16);
+    const auto max_32c_64g      = make_topo(true,  false, 17, 32,  64);
+    const auto max_36c_128g     = make_topo(true,  false, 17, 36, 128);
+    const auto apple11_64c_256g = make_topo(true,  true,  18, 64, 256);
+    const auto m3_10c_24g       = make_topo(false, false, 15, 10,  24);
+    const auto m4_10c_16g       = make_topo(false, false, 16, 10,  16);
+
+    // Pure eligibility predicate contract across all positive & negative tiers/switches (0 probes).
+    auto chk_warm_pred = [&](const char* lbl, const md::MetalHwTopo& topo,
+                             bool autotune, bool force_m3, bool exp) {
+        const bool got = p::should_warm_attn_q8_v4(topo, autotune, force_m3);
+        if (got != exp) {
+            std::printf("FAIL Q8V4 should_warm_attn_q8_v4(%s): got=%d expected=%d\n",
+                        lbl, int(got), int(exp));
+            ++bad;
+        }
+    };
+    chk_warm_pred("pro_20c_64g",            pro_20c_64g,      true,  false, true);
+    chk_warm_pred("ultra_64c_256",          ultra_64c_256,    true,  false, true);
+    chk_warm_pred("pro_20c_64g_auto0",      pro_20c_64g,      false, false, false);
+    chk_warm_pred("pro_20c_64g_fm3",        pro_20c_64g,      true,  true,  false);
+    chk_warm_pred("ultra_64c_256_auto0",    ultra_64c_256,    false, false, false);
+    chk_warm_pred("ultra_64c_256_fm3",      ultra_64c_256,    true,  true,  false);
+    chk_warm_pred("m5_10c_16g",             m5_10c_16g,       true,  false, false);
+    chk_warm_pred("pro_20c_48g",            pro_20c_48g,      true,  false, false);
+    chk_warm_pred("ultra_48c_64g",          ultra_48c_64g,    true,  false, false);
+    chk_warm_pred("max_32c_64g",            max_32c_64g,      true,  false, false);
+    chk_warm_pred("max_36c_128g",           max_36c_128g,     true,  false, false);
+    chk_warm_pred("apple11_64c_256g",       apple11_64c_256g, true,  false, false);
+    chk_warm_pred("m3_10c_24g",             m3_10c_24g,       true,  false, false);
+    chk_warm_pred("m4_10c_16g",             m4_10c_16g,       true,  false, false);
+
     p::metal_attn_q8_mpp_set_override(1);
 
+    // Pre-probe negative guards: calling warm_attention_pipelines() under disabled switches or
+    // unmeasured / non-Apple10-gen17 tiers MUST leave V4 completely unprobed.
+    struct NegWarmCase {
+        const char* name;
+        const md::MetalHwTopo* topo;
+        int autotune;
+        int force_m3;
+    };
+    const NegWarmCase neg_warm_cases[] = {
+        {"ultra_autotune0",  &ultra_64c_256,    0, 0},
+        {"ultra_force_m3",   &ultra_64c_256,    1, 1},
+        {"pro_20c_48g",      &pro_20c_48g,      1, 0},
+        {"ultra_48c_64g",    &ultra_48c_64g,    1, 0},
+        {"apple11_64c_256g", &apple11_64c_256g, 1, 0},
+        {"m5_10c_16g",       &m5_10c_16g,       1, 0},
+        {"max_36c_128g",     &max_36c_128g,     1, 0},
+    };
+    for (const auto& nc : neg_warm_cases) {
+        md::set_hw_topo_override_for_test(nc.topo);
+        md::set_metal_autotune_override_for_test(nc.autotune);
+        md::set_metal_force_m3_override_for_test(nc.force_m3);
+        p::warm_attention_pipelines();
+        if (p::muse_attn_q8_v4_pipelines_probed() || p::muse_attn_q8_v4_pipes(/*allow_probe=*/false).ready) {
+            std::printf("FAIL Q8V4 warm_preprobe: negative config '%s' probed V4\n", nc.name);
+            ++bad;
+        }
+    }
+
+    // Verified Apple10 Ultra 96G+ MUST pre-probe V4 during warm_attention_pipelines().
+    md::set_metal_autotune_override_for_test(1);
+    md::set_metal_force_m3_override_for_test(0);
+    md::set_hw_topo_override_for_test(&ultra_64c_256);
     p::warm_attention_pipelines();
 
-    const auto v4 = p::muse_attn_q8_v4_pipes(/*allow_probe=*/false);
-    const bool warmed_ok = p::muse_attn_q8_v4_pipelines_probed() &&
-                           v4.ready && v4.cow != nullptr && v4.batch != nullptr && v4.solo != nullptr &&
-                           !p::muse_attn_batch_devq_pipelines_probed();
-    if (!warmed_ok) {
-        std::printf("FAIL Q8V4 warm_preprobe: post-warm state invalid (probed=%d ready=%d cow=%d batch=%d solo=%d devq_probed=%d)\n",
-                    int(p::muse_attn_q8_v4_pipelines_probed()), int(v4.ready),
-                    int(v4.cow != nullptr), int(v4.batch != nullptr), int(v4.solo != nullptr),
+    const auto v4_ultra = p::muse_attn_q8_v4_pipes(/*allow_probe=*/false);
+    const bool ultra_warmed_ok = p::muse_attn_q8_v4_pipelines_probed() &&
+                                 v4_ultra.ready && v4_ultra.cow != nullptr &&
+                                 v4_ultra.batch != nullptr && v4_ultra.solo != nullptr &&
+                                 !p::muse_attn_batch_devq_pipelines_probed();
+    if (!ultra_warmed_ok) {
+        std::printf("FAIL Q8V4 warm_preprobe(ultra): post-warm state invalid (probed=%d ready=%d cow=%d batch=%d solo=%d devq_probed=%d)\n",
+                    int(p::muse_attn_q8_v4_pipelines_probed()), int(v4_ultra.ready),
+                    int(v4_ultra.cow != nullptr), int(v4_ultra.batch != nullptr), int(v4_ultra.solo != nullptr),
                     int(p::muse_attn_batch_devq_pipelines_probed()));
+        ++bad;
+    }
+
+    // Verified Apple10 Pro 64G+ also returns ready == true (and warm_attention_pipelines() stays ready).
+    md::set_hw_topo_override_for_test(&pro_20c_64g);
+    p::warm_attention_pipelines();
+    const auto v4_pro = p::muse_attn_q8_v4_pipes(/*allow_probe=*/false);
+    const bool pro_warmed_ok = v4_pro.ready && v4_pro.cow != nullptr &&
+                               v4_pro.batch != nullptr && v4_pro.solo != nullptr &&
+                               !p::muse_attn_batch_devq_pipelines_probed();
+    if (!pro_warmed_ok) {
+        std::printf("FAIL Q8V4 warm_preprobe(pro): post-warm state invalid (ready=%d cow=%d batch=%d solo=%d devq_probed=%d)\n",
+                    int(v4_pro.ready), int(v4_pro.cow != nullptr), int(v4_pro.batch != nullptr),
+                    int(v4_pro.solo != nullptr), int(p::muse_attn_batch_devq_pipelines_probed()));
         ++bad;
     }
 
@@ -2298,7 +2409,7 @@ int test_q8_v4_warm_preprobe_contract() {
     const bool m3_backend_suppressed = !p::muse_attn_q8_v4_pipes(/*allow_probe=*/false).ready;
     md::set_mm_backend_for_test(-1);
 
-    md::MetalHwTopo fake_a11 = fake_pro;
+    md::MetalHwTopo fake_a11 = pro_20c_64g;
     fake_a11.is_apple11 = true;
     fake_a11.gpu_gen = 18;
     md::set_hw_topo_override_for_test(&fake_a11);
@@ -2312,7 +2423,7 @@ int test_q8_v4_warm_preprobe_contract() {
     }
 
     if (bad == 0) {
-        std::printf("PASS Q8V4 warm_preprobe: unprobed->warm_ready=1, force_m3/m3_backend/apple11 suppressed=1\n");
+        std::printf("PASS Q8V4 warm_preprobe: unmeasured_unprobed=1, ultra/pro warm_ready=1, force_m3/m3_backend/apple11 suppressed=1\n");
     }
     return bad;
 }
@@ -2649,7 +2760,7 @@ int test_q8_v3_v1_gpu_parity(g::Stream s) {
         }
     }
 
-    // ---- Part B: Production try_attend_128_q8_mpp (Pro V4 vs Ultra V1 vs B0 Baseline vs CPU FP64) ----
+    // ---- Part B: Production try_attend_128_q8_mpp (Pro V4 vs Ultra V4 vs B0 Baseline vs CPU FP64) ----
     // Covers odd tail L=4266 (>4096), full Muse L=26410, SWA+ring wraparound (4K eager & captured `at` +
     // 4096), captured `at != nullptr`, branching Tree16 (`d_tree16 != nullptr` + sibling isolation), and
     // AUTOTUNE=0 / FORCE_M3=1 rollback.
@@ -2711,7 +2822,7 @@ int test_q8_v3_v1_gpu_parity(g::Stream s) {
                     std::snprintf(lbl, sizeof(lbl), "solo_V4_L4266_R%d_%s", rows, use_at ? "at" : "eager");
                     check_det3_and_metrics(lbl, v3_0, v3_1, v3_2, ref, "CPU");
                     check_det3_and_metrics(lbl, v3_0, v3_1, v3_2, b0,  "B0");
-                    std::snprintf(lbl, sizeof(lbl), "solo_V1_L4266_R%d_%s", rows, use_at ? "at" : "eager");
+                    std::snprintf(lbl, sizeof(lbl), "solo_ultra_V4_L4266_R%d_%s", rows, use_at ? "at" : "eager");
                     check_det3_and_metrics(lbl, v1_0, v1_1, v1_2, ref, "CPU");
                     check_det3_and_metrics(lbl, v1_0, v1_1, v1_2, b0,  "B0");
                 }
@@ -2742,8 +2853,8 @@ int test_q8_v3_v1_gpu_parity(g::Stream s) {
             const auto v1_2 = run_solo_prod(ultra_64c_256, true,  d_q, h_q.size(), kv_ring, pos0, rows, kRing, kRing, nullptr, 0, nullptr);
             check_det3_and_metrics("solo_V4_SWA4096_wrap_R12", v3_0, v3_1, v3_2, ref, "CPU");
             check_det3_and_metrics("solo_V4_SWA4096_wrap_R12", v3_0, v3_1, v3_2, b0,  "B0");
-            check_det3_and_metrics("solo_V1_SWA4096_wrap_R12", v1_0, v1_1, v1_2, ref, "CPU");
-            check_det3_and_metrics("solo_V1_SWA4096_wrap_R12", v1_0, v1_1, v1_2, b0,  "B0");
+            check_det3_and_metrics("solo_ultra_V4_SWA4096_wrap_R12", v1_0, v1_1, v1_2, ref, "CPU");
+            check_det3_and_metrics("solo_ultra_V4_SWA4096_wrap_R12", v1_0, v1_1, v1_2, b0,  "B0");
         }
 
         // B3) Branching Tree16 (`d_tree16 != nullptr`, pos0=4200, rows=16 -> devq!) + sibling isolation
@@ -2769,7 +2880,7 @@ int test_q8_v3_v1_gpu_parity(g::Stream s) {
             const auto v1_1 = run_solo_prod(ultra_64c_256, true,  d_q, h_q.size(), kv_t, pos0, rows, 0, 0, nullptr, 0, d_tree.ptr);
             const auto v1_2 = run_solo_prod(ultra_64c_256, true,  d_q, h_q.size(), kv_t, pos0, rows, 0, 0, nullptr, 0, d_tree.ptr);
             check_det3_and_metrics("solo_V4_tree16_pos4200_R16", v3_0, v3_1, v3_2, b0, "B0");
-            check_det3_and_metrics("solo_V1_tree16_pos4200_R16", v1_0, v1_1, v1_2, b0, "B0");
+            check_det3_and_metrics("solo_ultra_V4_tree16_pos4200_R16", v1_0, v1_1, v1_2, b0, "B0");
 
             // Perturb sibling node_b (+10.0f K/V): disjoint sibling node_a MUST change by exact 0.0f!
             int node_a = -1, node_b = -1;
@@ -2799,7 +2910,7 @@ int test_q8_v3_v1_gpu_parity(g::Stream s) {
             const bool iso_ok = (node_a > 0 && node_b > 0 &&
                                  max_a_v3 == 0.0f && max_a_v1 == 0.0f &&
                                  max_b_v3 > 0.01f && max_b_v1 > 0.01f);
-            std::printf("%s Q8V4V1 tree16 sibling isolation: V4(a=%.8f b=%.4f) V1(a=%.8f b=%.4f)\n",
+            std::printf("%s Q8V4 tree16 sibling isolation: ProV4(a=%.8f b=%.4f) UltraV4(a=%.8f b=%.4f)\n",
                         iso_ok ? "PASS" : "FAIL", max_a_v3, max_b_v3, max_a_v1, max_b_v1);
             if (!iso_ok) ++bad;
         }
@@ -2823,7 +2934,7 @@ int test_q8_v3_v1_gpu_parity(g::Stream s) {
                 char lbl[64];
                 std::snprintf(lbl, sizeof(lbl), "solo_V4_L26410_R%d", rows);
                 check_det3_and_metrics(lbl, v3_0, v3_1, v3_2, b0, "B0");
-                std::snprintf(lbl, sizeof(lbl), "solo_V1_L26410_R%d", rows);
+                std::snprintf(lbl, sizeof(lbl), "solo_ultra_V4_L26410_R%d", rows);
                 check_det3_and_metrics(lbl, v1_0, v1_1, v1_2, b0, "B0");
             }
         }
@@ -2870,15 +2981,26 @@ int test_q8_v3_v1_gpu_parity(g::Stream s) {
                     const auto v4_1 = run_solo_prod(pro_20c_64g, true, d_q, h_q.size(), kv_swa, sc.pos0, sc.rows, kWin, kRing, atp, room, nullptr);
                     const auto v4_2 = run_solo_prod(pro_20c_64g, true, d_q, h_q.size(), kv_swa, sc.pos0, sc.rows, kWin, kRing, atp, room, nullptr);
 
+                    // Ultra 64c/256G Solo SWA (keys <= 4096) MUST stay on baseline q32_k32 + join (2 dispatches, NOT V4 3 dispatches)
+                    const uint64_t du = g::metal::stats().dispatches;
+                    const auto u_swa = run_solo_prod(ultra_64c_256, true, d_q, h_q.size(), kv_swa, sc.pos0, sc.rows, kWin, kRing, atp, room, nullptr);
+                    const uint64_t disp_u = g::metal::stats().dispatches - du;
+
                     char lbl[64];
                     std::snprintf(lbl, sizeof(lbl), "%s_%s", sc.name, use_at ? "at" : "eager");
-                    if (disp_b0 != 2u || disp_v4 != 3u) {
-                        std::printf("FAIL Q8V4 %s dispatch routing: disp_b0=%llu (exp 2) disp_v4=%llu (exp 3)\n",
-                                    lbl, (unsigned long long) disp_b0, (unsigned long long) disp_v4);
+                    if (disp_b0 != 2u || disp_v4 != 3u || disp_u != 2u) {
+                        std::printf("FAIL Q8V4 %s dispatch routing: disp_b0=%llu (exp 2) disp_v4=%llu (exp 3) disp_ultra=%llu (exp 2)\n",
+                                    lbl, (unsigned long long) disp_b0, (unsigned long long) disp_v4, (unsigned long long) disp_u);
                         ++bad;
                     }
                     check_det3_and_metrics(lbl, v4_0, v4_1, v4_2, ref, "CPU");
                     check_det3_and_metrics(lbl, v4_0, v4_1, v4_2, b0,  "B0");
+                    const Metrics mu = eval_metrics(u_swa, ref);
+                    if (mu.nonfinite != 0 || mu.cos_sim < 0.999999 || mu.max_abs > 2e-3) {
+                        std::printf("FAIL Q8V4 %s ultra solo SWA parity: cos=%.8f max=%.3e nf=%d\n",
+                                    lbl, mu.cos_sim, mu.max_abs, mu.nonfinite);
+                        ++bad;
+                    }
                 }
             }
 
@@ -2955,7 +3077,7 @@ int test_q8_v3_v1_gpu_parity(g::Stream s) {
         }
     }
 
-    // ---- Part C: Production metal_muse_batch_attend_only CoW Cascade (Pro V4 vs Ultra V1 vs B0 vs CPU) ----
+    // ---- Part C: Production metal_muse_batch_attend_only CoW Cascade (Pro V4 vs Ultra V4 vs B0 vs CPU) ----
     {
         p::metal_muse_attn_batch_set_override(1);
         p::metal_muse_kv_cow_set_override(1);
@@ -3025,7 +3147,7 @@ int test_q8_v3_v1_gpu_parity(g::Stream s) {
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "prod_V4_%s", cc.name);
             check_det3_and_metrics(lbl, v3_0, v3_1, v3_2, b0, "B0");
-            std::snprintf(lbl, sizeof(lbl), "prod_V1_%s", cc.name);
+            std::snprintf(lbl, sizeof(lbl), "prod_ultra_V4_%s", cc.name);
             check_det3_and_metrics(lbl, v1_0, v1_1, v1_2, b0, "B0");
 
             if (cc.check_cpu) {
@@ -3035,13 +3157,13 @@ int test_q8_v3_v1_gpu_parity(g::Stream s) {
                 }
                 std::snprintf(lbl, sizeof(lbl), "prod_V4_%s", cc.name);
                 check_det3_and_metrics(lbl, v3_0, v3_1, v3_2, ref, "CPU");
-                std::snprintf(lbl, sizeof(lbl), "prod_V1_%s", cc.name);
+                std::snprintf(lbl, sizeof(lbl), "prod_ultra_V4_%s", cc.name);
                 check_det3_and_metrics(lbl, v1_0, v1_1, v1_2, ref, "CPU");
             }
         }
     }
 
-    // ---- Part D: Production metal_muse_batch_attend_only Batched SWA (4x32k, 8x32k, 16x32k; Pro V4 vs B0 vs CPU + FORCE_M3=1) ----
+    // ---- Part D: Production metal_muse_batch_attend_only Batched SWA (Pro V4 + Ultra V4/guard vs B0 vs CPU + FORCE_M3=1) ----
     {
         p::metal_muse_attn_batch_set_override(1);
         p::metal_muse_kv_cow_set_override(1);
@@ -3068,14 +3190,16 @@ int test_q8_v3_v1_gpu_parity(g::Stream s) {
             const auto h_q = fill_spiky_q(total_rows, 0x560000ULL + uint64_t(C));
             Buffer d_q(h_q), d_out(h_q.size() * sizeof(float));
 
-            auto run_swa_prod = [&](const md::MetalHwTopo& topo, bool autotune) {
+            auto run_swa_prod = [&](const md::MetalHwTopo& topo, bool autotune, uint64_t* out_disp = nullptr) {
                 md::set_hw_topo_override_for_test(&topo);
                 md::set_metal_autotune_override_for_test(autotune ? 1 : 0);
                 md::set_metal_force_m3_override_for_test(0);
                 ck(g::memset_async(d_out.ptr, 0xFF, h_q.size() * sizeof(float), s));
+                const uint64_t d0 = g::metal::stats().dispatches;
                 const bool ok = p::metal_muse_batch_attend_only(
                     d_q.as<float>(), d_out.as<float>(), slots.data(), C, total_rows,
                     p::MuseKvFmt::Q8_0, n_head, n_kv, kHd, scale, kWin, kRing, s);
+                if (out_disp) *out_disp = g::metal::stats().dispatches - d0;
                 ck(g::stream_synchronize(s));
                 if (!ok) {
                     std::printf("FAIL Q8V4 prod_swa_C%d: metal_muse_batch_attend_only returned false\n", C);
@@ -3088,7 +3212,10 @@ int test_q8_v3_v1_gpu_parity(g::Stream s) {
             const auto v4_0 = run_swa_prod(pro_20c_64g,   true);
             const auto v4_1 = run_swa_prod(pro_20c_64g,   true);
             const auto v4_2 = run_swa_prod(pro_20c_64g,   true);
-            const auto u_0  = run_swa_prod(ultra_64c_256, true);
+            uint64_t disp_u = 0;
+            const auto u_0  = run_swa_prod(ultra_64c_256, true, &disp_u);
+            const auto u_1  = run_swa_prod(ultra_64c_256, true);
+            const auto u_2  = run_swa_prod(ultra_64c_256, true);
 
             std::vector<float> ref(h_q.size(), 0.0f);
             for (int i = 0; i < C; ++i) {
@@ -3098,12 +3225,14 @@ int test_q8_v3_v1_gpu_parity(g::Stream s) {
             std::snprintf(lbl, sizeof(lbl), "prod_V4_swa_%dx32k_m4", C);
             check_det3_and_metrics(lbl, v4_0, v4_1, v4_2, ref, "CPU");
             check_det3_and_metrics(lbl, v4_0, v4_1, v4_2, b0,  "B0");
-            const Metrics mu = eval_metrics(u_0, ref);
-            if (mu.nonfinite != 0 || mu.cos_sim < 0.999999 || mu.max_abs > 2e-3) {
-                std::printf("FAIL Q8V4 prod_Ultra_swa_%dx32k: cos=%.8f max=%.3e nf=%d\n",
-                            C, mu.cos_sim, mu.max_abs, mu.nonfinite);
+            if (disp_u != 3u) {
+                std::printf("FAIL Q8V4 prod_ultra_V4_swa_%dx32k_m4 dispatch routing: disp=%llu (exp 3)\n",
+                            C, (unsigned long long) disp_u);
                 ++bad;
             }
+            std::snprintf(lbl, sizeof(lbl), "prod_ultra_V4_swa_%dx32k_m4", C);
+            check_det3_and_metrics(lbl, u_0, u_1, u_2, ref, "CPU");
+            check_det3_and_metrics(lbl, u_0, u_1, u_2, b0,  "B0");
 
             // FORCE_M3=1 rollback MUST cleanly disable batched SWA (returns false, 0 dispatches)
             if (C == 8) {
@@ -3122,6 +3251,79 @@ int test_q8_v3_v1_gpu_parity(g::Stream s) {
                     ++bad;
                 }
             }
+        }
+
+        // Ultra 64c/256G Batched SWA sub-tile & m_tot < 32 runtime guard parity:
+        //   - max_m = 32 ragged ({2, 1, 2, 1}) + wrap-around ring -> 3 dispatches (pack_q + v4_batch + join)
+        //   - max_m = 48 ({3, 3, 3, 3}) + wrap-around ring       -> 3 dispatches (pack_q + v4_batch + join)
+        //   - max_m = 16 ({1, 1, 1, 1}) + wrap-around ring       -> 2 dispatches (batch_q16_k32_tgq + join, NOT V4!)
+        struct UltraSwaCase {
+            const char* name;
+            int n_toks[4];
+            uint64_t exp_disp;
+        };
+        const UltraSwaCase ultra_swa_cases[] = {
+            {"prod_ultra_V4_swa_m32_ragged", {2, 1, 2, 1}, 3u},
+            {"prod_ultra_V4_swa_m48",        {3, 3, 3, 3}, 3u},
+            {"prod_ultra_swa_m16_guard",     {1, 1, 1, 1}, 2u},
+        };
+        const int64_t wrap_pos0[4] = {5000, 6142, 6143, 6250};
+        for (size_t ci = 0; ci < sizeof(ultra_swa_cases) / sizeof(ultra_swa_cases[0]); ++ci) {
+            const auto& uc = ultra_swa_cases[ci];
+            constexpr int C = 4;
+            int total_rows = 0;
+            std::vector<std::unique_ptr<KvPool>> pools;
+            std::vector<p::MuseSlotKvDesc> slots(C);
+            for (int i = 0; i < C; ++i) {
+                pools.push_back(std::make_unique<KvPool>(p::MuseKvFmt::Q8_0, kRing, n_kv));
+                fill_spiky_q8(*pools[i], 0x20270400ULL + uint64_t(ci * 16 + size_t(i)));
+                slots[i].seq_id = i;
+                slots[i].row_off = total_rows;
+                slots[i].n_tokens = uc.n_toks[i];
+                slots[i].pos0 = wrap_pos0[i];
+                slots[i].pfx_len = 0;
+                slots[i].sfx_k = pools[i]->dev_k(); slots[i].sfx_ks = pools[i]->dev_ks();
+                slots[i].sfx_v = pools[i]->dev_v(); slots[i].sfx_vs = pools[i]->dev_vs();
+                total_rows += uc.n_toks[i];
+            }
+            const auto h_q = fill_spiky_q(total_rows, 0x570000ULL + uint64_t(ci));
+            Buffer d_q(h_q), d_out(h_q.size() * sizeof(float));
+
+            auto run_ultra_swa = [&](bool autotune, uint64_t* out_disp = nullptr) {
+                md::set_hw_topo_override_for_test(&ultra_64c_256);
+                md::set_metal_autotune_override_for_test(autotune ? 1 : 0);
+                md::set_metal_force_m3_override_for_test(0);
+                ck(g::memset_async(d_out.ptr, 0xFF, h_q.size() * sizeof(float), s));
+                const uint64_t d0 = g::metal::stats().dispatches;
+                const bool ok = p::metal_muse_batch_attend_only(
+                    d_q.as<float>(), d_out.as<float>(), slots.data(), C, total_rows,
+                    p::MuseKvFmt::Q8_0, n_head, n_kv, kHd, scale, kWin, kRing, s);
+                if (out_disp) *out_disp = g::metal::stats().dispatches - d0;
+                ck(g::stream_synchronize(s));
+                if (!ok) {
+                    std::printf("FAIL Q8V4 %s: metal_muse_batch_attend_only returned false\n", uc.name);
+                    ++bad;
+                }
+                return d_out.read<float>(h_q.size());
+            };
+
+            const auto b0 = run_ultra_swa(/*autotune=*/false);
+            uint64_t disp_u = 0;
+            const auto u0 = run_ultra_swa(/*autotune=*/true, &disp_u);
+            const auto u1 = run_ultra_swa(/*autotune=*/true);
+            const auto u2 = run_ultra_swa(/*autotune=*/true);
+
+            std::vector<float> ref(h_q.size(), 0.0f);
+            for (int i = 0; i < C; ++i) {
+                cpu_ref_attend_slot(h_q, nullptr, pools[i].get(), slots[i], n_head, n_kv, scale, kWin, kRing, ref);
+            }
+            if (disp_u != uc.exp_disp) {
+                std::printf("FAIL Q8V4 %s dispatch routing: disp=%llu (exp %llu)\n",
+                            uc.name, (unsigned long long) disp_u, (unsigned long long) uc.exp_disp);
+                ++bad;
+            }
+            check_det3_and_metrics(uc.name, u0, u1, u2, ref, "CPU");
+            check_det3_and_metrics(uc.name, u0, u1, u2, b0,  "B0");
         }
     }
 
@@ -3317,6 +3519,212 @@ int test_q8_v3_v1_gpu_parity(g::Stream s) {
             const auto ref_eager = d_out.read<float>(h_q.size());
 
             capture_replay_check("batch_swa_8x32k_m4", s, d_out, h_q.size(), 3u, 5e-4, ref_cpu, ref_eager, [&] {
+                return p::metal_muse_batch_attend_only(
+                    d_q.as<float>(), d_out.as<float>(), slots.data(), C, total_rows,
+                    p::MuseKvFmt::Q8_0, n_head, n_kv, kHd, scale, kWin, kRing, s);
+            });
+        }
+
+        // ---- Ultra 64c/256G Metal Graph Capture + Replay Parity (allow_v4_probe == false during capture!) ----
+        md::set_hw_topo_override_for_test(&ultra_64c_256);
+        md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(0);
+
+        // E1-Ultra) Solo Global 32K (L=4266, R=12, d_at != nullptr, room=8532, splits=32) -> 3 nodes (pack_q + v4 + join)
+        {
+            constexpr int kL = 4266, rows = 12;
+            constexpr int64_t pos0 = kL - rows;
+            const auto sp = p::plan_solo_attn_q8_devq(ultra_64c_256, true, false, n_kv, 3, gqa, kL, 63);
+            if (sp.kernel != p::SoloAttnQ8DevqKernel::V4_64x32_RegSm || sp.splits != 32) {
+                std::printf("FAIL Q8V4 capture E1-Ultra plan: k=%d s=%d (exp V4, 32)\n", int(sp.kernel), sp.splits);
+                ++bad;
+            }
+            KvPool kv(p::MuseKvFmt::Q8_0, kL, n_kv);
+            fill_spiky_q8(kv, 0x20270501ULL);
+            const auto h_q = fill_spiky_q(rows, 0x7100ULL);
+            Buffer d_q(h_q), d_out(h_q.size() * sizeof(float)), d_at(sizeof(long long));
+            long long h_at = (long long) pos0;
+            d_at.put(&h_at, sizeof(h_at));
+            p::Kvq8 kq{static_cast<const int8_t*>(kv.dev_k()), static_cast<const uint16_t*>(kv.dev_ks()), 0};
+            p::Kvq8 vq{static_cast<const int8_t*>(kv.dev_v()), static_cast<const uint16_t*>(kv.dev_vs()), 0};
+
+            std::vector<float> ref_cpu(h_q.size(), 0.0f);
+            p::MuseSlotKvDesc sl{}; sl.row_off = 0; sl.n_tokens = rows; sl.pos0 = pos0;
+            cpu_ref_attend_slot(h_q, nullptr, &kv, sl, n_head, n_kv, scale, 0, 0, ref_cpu);
+
+            ck(g::memset_async(d_out.ptr, 0xFF, h_q.size() * sizeof(float), s));
+            const bool e_ok = p::try_attend_128_q8_mpp(
+                d_q.as<float>(), 0, rows, d_out.as<float>(), kHd, n_head, n_kv, scale, s,
+                0, 0, false, d_at.as<long long>(), 8532, kq, vq, nullptr, nullptr, nullptr);
+            ck(g::stream_synchronize(s));
+            if (!e_ok) { std::printf("FAIL Q8V4 capture E1-Ultra eager\n"); ++bad; }
+            const auto ref_eager = d_out.read<float>(h_q.size());
+
+            capture_replay_check("ultra_solo_global_s32_at", s, d_out, h_q.size(), 3u, 5e-4, ref_cpu, ref_eager, [&] {
+                return p::try_attend_128_q8_mpp(
+                    d_q.as<float>(), 0, rows, d_out.as<float>(), kHd, n_head, n_kv, scale, s,
+                    0, 0, false, d_at.as<long long>(), 8532, kq, vq, nullptr, nullptr, nullptr);
+            });
+        }
+
+        // E2-Ultra) Solo SWA 4K (W=2048, ring=6144, pos0=6136 wrap, R=16, d_at != nullptr, room=2063) -> 2 nodes (baseline q32_k32 + join, NOT V4 3-node!)
+        {
+            constexpr int kWin = 2048, kRing = 6144, rows = 16;
+            constexpr int64_t pos0 = 6136;
+            constexpr int kRoom = kWin + rows - 1;
+            KvPool kv(p::MuseKvFmt::Q8_0, kRing, n_kv);
+            fill_spiky_q8(kv, 0x20270502ULL);
+            const auto h_q = fill_spiky_q(rows, 0x7200ULL);
+            Buffer d_q(h_q), d_out(h_q.size() * sizeof(float)), d_at(sizeof(long long));
+            long long h_at = (long long) pos0;
+            d_at.put(&h_at, sizeof(h_at));
+            p::Kvq8 kq{static_cast<const int8_t*>(kv.dev_k()), static_cast<const uint16_t*>(kv.dev_ks()), 0};
+            p::Kvq8 vq{static_cast<const int8_t*>(kv.dev_v()), static_cast<const uint16_t*>(kv.dev_vs()), 0};
+
+            std::vector<float> ref_cpu(h_q.size(), 0.0f);
+            p::MuseSlotKvDesc sl{}; sl.row_off = 0; sl.n_tokens = rows; sl.pos0 = pos0;
+            cpu_ref_attend_slot(h_q, nullptr, &kv, sl, n_head, n_kv, scale, kWin, kRing, ref_cpu);
+
+            ck(g::memset_async(d_out.ptr, 0xFF, h_q.size() * sizeof(float), s));
+            const bool e_ok = p::try_attend_128_q8_mpp(
+                d_q.as<float>(), 0, rows, d_out.as<float>(), kHd, n_head, n_kv, scale, s,
+                kWin, kRing, false, d_at.as<long long>(), kRoom, kq, vq, nullptr, nullptr, nullptr);
+            ck(g::stream_synchronize(s));
+            if (!e_ok) { std::printf("FAIL Q8V4 capture E2-Ultra eager\n"); ++bad; }
+            const auto ref_eager = d_out.read<float>(h_q.size());
+
+            capture_replay_check("ultra_solo4k_swa_base2_at", s, d_out, h_q.size(), 2u, 5e-4, ref_cpu, ref_eager, [&] {
+                return p::try_attend_128_q8_mpp(
+                    d_q.as<float>(), 0, rows, d_out.as<float>(), kHd, n_head, n_kv, scale, s,
+                    kWin, kRing, false, d_at.as<long long>(), kRoom, kq, vq, nullptr, nullptr, nullptr);
+            });
+        }
+
+        // E3-Ultra) CoW Cascade (C=4, m=6, R=24, pfx=4096, sfx=42, splits=16) -> 5 nodes (cow_pack + v4_cow + pack_slots + sfx + join)
+        {
+            constexpr int C = 4, m = 6, total_rows = C * m, pfx_len = 4096, sfx_len = 42;
+            const auto cp = p::plan_muse_cow_pfx_q8(
+                ultra_64c_256, true, false, p::MuseKvFmt::Q8_0, true, gqa, n_kv, /*q_tiles=*/6, pfx_len, 62);
+            if (cp.kernel != p::MuseCowPfxQ8Kernel::V4_64x32_RegSm || cp.splits != 16) {
+                std::printf("FAIL Q8V4 capture E3-Ultra plan: k=%d s=%d (exp V4, 16)\n", int(cp.kernel), cp.splits);
+                ++bad;
+            }
+            KvPool pfx(p::MuseKvFmt::Q8_0, pfx_len, n_kv);
+            fill_spiky_q8(pfx, 0x20270503ULL);
+            std::vector<std::unique_ptr<KvPool>> sfx;
+            std::vector<p::MuseSlotKvDesc> slots(C);
+            for (int i = 0; i < C; ++i) {
+                sfx.push_back(std::make_unique<KvPool>(p::MuseKvFmt::Q8_0, sfx_len + 16, n_kv));
+                fill_spiky_q8(*sfx[i], 0x20270510ULL + uint64_t(i));
+                slots[i].seq_id = i; slots[i].row_off = i * m; slots[i].n_tokens = m;
+                slots[i].pos0 = int64_t(pfx_len + sfx_len - m); slots[i].pfx_len = pfx_len;
+                slots[i].pfx_k = pfx.dev_k(); slots[i].pfx_ks = pfx.dev_ks();
+                slots[i].pfx_v = pfx.dev_v(); slots[i].pfx_vs = pfx.dev_vs();
+                slots[i].sfx_k = sfx[i]->dev_k(); slots[i].sfx_ks = sfx[i]->dev_ks();
+                slots[i].sfx_v = sfx[i]->dev_v(); slots[i].sfx_vs = sfx[i]->dev_vs();
+            }
+            const auto h_q = fill_spiky_q(total_rows, 0x7300ULL);
+            Buffer d_q(h_q), d_out(h_q.size() * sizeof(float));
+
+            std::vector<float> ref_cpu(h_q.size(), 0.0f);
+            for (int i = 0; i < C; ++i) {
+                cpu_ref_attend_slot(h_q, &pfx, sfx[i].get(), slots[i], n_head, n_kv, scale, 0, 0, ref_cpu);
+            }
+            ck(g::memset_async(d_out.ptr, 0xFF, h_q.size() * sizeof(float), s));
+            const bool e_ok = p::metal_muse_batch_attend_only(
+                d_q.as<float>(), d_out.as<float>(), slots.data(), C, total_rows,
+                p::MuseKvFmt::Q8_0, n_head, n_kv, kHd, scale, 0, 0, s);
+            ck(g::stream_synchronize(s));
+            if (!e_ok) { std::printf("FAIL Q8V4 capture E3-Ultra eager\n"); ++bad; }
+            const auto ref_eager = d_out.read<float>(h_q.size());
+
+            capture_replay_check("ultra_cow_C4_m6_pfx4096_s16", s, d_out, h_q.size(), 5u, 5e-4, ref_cpu, ref_eager, [&] {
+                return p::metal_muse_batch_attend_only(
+                    d_q.as<float>(), d_out.as<float>(), slots.data(), C, total_rows,
+                    p::MuseKvFmt::Q8_0, n_head, n_kv, kHd, scale, 0, 0, s);
+            });
+        }
+
+        // E4-Ultra) Batched SWA (C=8, m=4, W=2048, ring=6144, splits=16) -> 3 nodes (pack_slots + v4_batch + join)
+        {
+            constexpr int C = 8, m = 4, total_rows = C * m, kWin = 2048, kRing = 6144;
+            const auto bp = p::plan_muse_batch_swa_q8_noncow(
+                ultra_64c_256, true, false, p::MuseKvFmt::Q8_0, true, gqa, C, n_kv, m * gqa, kWin + m - 1, 47);
+            if (bp.kernel != p::MuseBatchNonCowQ8Kernel::V4_64x32_RegSm || bp.splits != 16) {
+                std::printf("FAIL Q8V4 capture E4-Ultra plan: k=%d s=%d (exp V4, 16)\n", int(bp.kernel), bp.splits);
+                ++bad;
+            }
+            std::vector<std::unique_ptr<KvPool>> pools;
+            std::vector<p::MuseSlotKvDesc> slots(C);
+            for (int i = 0; i < C; ++i) {
+                pools.push_back(std::make_unique<KvPool>(p::MuseKvFmt::Q8_0, kRing, n_kv));
+                fill_spiky_q8(*pools[i], 0x20270540ULL + uint64_t(i));
+                slots[i].seq_id = i; slots[i].row_off = i * m; slots[i].n_tokens = m;
+                slots[i].pos0 = 5000 + int64_t(i) * 197; slots[i].pfx_len = 0;
+                slots[i].sfx_k = pools[i]->dev_k(); slots[i].sfx_ks = pools[i]->dev_ks();
+                slots[i].sfx_v = pools[i]->dev_v(); slots[i].sfx_vs = pools[i]->dev_vs();
+            }
+            const auto h_q = fill_spiky_q(total_rows, 0x7400ULL);
+            Buffer d_q(h_q), d_out(h_q.size() * sizeof(float));
+
+            std::vector<float> ref_cpu(h_q.size(), 0.0f);
+            for (int i = 0; i < C; ++i) {
+                cpu_ref_attend_slot(h_q, nullptr, pools[i].get(), slots[i], n_head, n_kv, scale, kWin, kRing, ref_cpu);
+            }
+            ck(g::memset_async(d_out.ptr, 0xFF, h_q.size() * sizeof(float), s));
+            const bool e_ok = p::metal_muse_batch_attend_only(
+                d_q.as<float>(), d_out.as<float>(), slots.data(), C, total_rows,
+                p::MuseKvFmt::Q8_0, n_head, n_kv, kHd, scale, kWin, kRing, s);
+            ck(g::stream_synchronize(s));
+            if (!e_ok) { std::printf("FAIL Q8V4 capture E4-Ultra eager\n"); ++bad; }
+            const auto ref_eager = d_out.read<float>(h_q.size());
+
+            capture_replay_check("ultra_batch_swa_8x32k_s16", s, d_out, h_q.size(), 3u, 5e-4, ref_cpu, ref_eager, [&] {
+                return p::metal_muse_batch_attend_only(
+                    d_q.as<float>(), d_out.as<float>(), slots.data(), C, total_rows,
+                    p::MuseKvFmt::Q8_0, n_head, n_kv, kHd, scale, kWin, kRing, s);
+            });
+        }
+
+        // E5-Ultra) Batched SWA ragged max_m_tot=32 ({2,1,2,1}) + wrap-around ring (W=2048, ring=6144, splits=16) -> 3 nodes
+        {
+            constexpr int C = 4, kWin = 2048, kRing = 6144;
+            const int n_toks[4] = {2, 1, 2, 1};
+            const int64_t wrap_pos0[4] = {5000, 6142, 6143, 6250};
+            const auto bp = p::plan_muse_batch_swa_q8_noncow(
+                ultra_64c_256, true, false, p::MuseKvFmt::Q8_0, true, gqa, C, n_kv, 32, kWin + 1, 252);
+            if (bp.kernel != p::MuseBatchNonCowQ8Kernel::V4_64x32_RegSm || bp.splits != 16) {
+                std::printf("FAIL Q8V4 capture E5-Ultra plan: k=%d s=%d (exp V4, 16)\n", int(bp.kernel), bp.splits);
+                ++bad;
+            }
+            int total_rows = 0;
+            std::vector<std::unique_ptr<KvPool>> pools;
+            std::vector<p::MuseSlotKvDesc> slots(C);
+            for (int i = 0; i < C; ++i) {
+                pools.push_back(std::make_unique<KvPool>(p::MuseKvFmt::Q8_0, kRing, n_kv));
+                fill_spiky_q8(*pools[i], 0x20270580ULL + uint64_t(i));
+                slots[i].seq_id = i; slots[i].row_off = total_rows; slots[i].n_tokens = n_toks[i];
+                slots[i].pos0 = wrap_pos0[i]; slots[i].pfx_len = 0;
+                slots[i].sfx_k = pools[i]->dev_k(); slots[i].sfx_ks = pools[i]->dev_ks();
+                slots[i].sfx_v = pools[i]->dev_v(); slots[i].sfx_vs = pools[i]->dev_vs();
+                total_rows += n_toks[i];
+            }
+            const auto h_q = fill_spiky_q(total_rows, 0x7500ULL);
+            Buffer d_q(h_q), d_out(h_q.size() * sizeof(float));
+
+            std::vector<float> ref_cpu(h_q.size(), 0.0f);
+            for (int i = 0; i < C; ++i) {
+                cpu_ref_attend_slot(h_q, nullptr, pools[i].get(), slots[i], n_head, n_kv, scale, kWin, kRing, ref_cpu);
+            }
+            ck(g::memset_async(d_out.ptr, 0xFF, h_q.size() * sizeof(float), s));
+            const bool e_ok = p::metal_muse_batch_attend_only(
+                d_q.as<float>(), d_out.as<float>(), slots.data(), C, total_rows,
+                p::MuseKvFmt::Q8_0, n_head, n_kv, kHd, scale, kWin, kRing, s);
+            ck(g::stream_synchronize(s));
+            if (!e_ok) { std::printf("FAIL Q8V4 capture E5-Ultra eager\n"); ++bad; }
+            const auto ref_eager = d_out.read<float>(h_q.size());
+
+            capture_replay_check("ultra_batch_swa_m32_ragged", s, d_out, h_q.size(), 3u, 5e-4, ref_cpu, ref_eager, [&] {
                 return p::metal_muse_batch_attend_only(
                     d_q.as<float>(), d_out.as<float>(), slots.data(), C, total_rows,
                     p::MuseKvFmt::Q8_0, n_head, n_kv, kHd, scale, kWin, kRing, s);

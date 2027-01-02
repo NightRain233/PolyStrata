@@ -1494,11 +1494,12 @@ MuseCowPfxQ8Plan plan_muse_cow_pfx_q8(const metal_detail::MetalHwTopo& topo,
     }
 
     if (ultra_96g) {
-        out.kernel = MuseCowPfxQ8Kernel::V1_64x64_PrefetchV;
+        out.kernel = MuseCowPfxQ8Kernel::V4_64x32_RegSm;
         if (max_splits > 1) {
-            // Verified Apple10 Ultra 96G+ (64c): floor to <= 4 * cores TGs and cap at 16 splits once
-            // 16 * base_tgs >= 3 * cores (avoids 5th-wave spill & part_o bloat).
-            // 4x32k (base_tgs=12) -> 16 (192 TGs); 8x32k (base_tgs=16) -> 16 (256 TGs).
+            // Verified Apple10 Ultra 96G+ (64c): V4_64x32_RegSm with floor to <= 4 * cores TGs and cap
+            // at 16 splits once 16 * base_tgs >= 3 * cores (avoids 5th-wave spill & part_o bloat).
+            // 4x32k (base_tgs=12) -> 16 (192 TGs); 8x32k (base_tgs=16) -> 16 (256 TGs);
+            // 16x32k R=16 (base_tgs=8) -> 32 (256 TGs); 16x32k R=48 (base_tgs=24) -> 10 (240 TGs).
             const int target_tgs = cores * 4;
             int want = std::max(1, target_tgs / base_tgs);
             if (want > 16 && base_tgs * 16 >= cores * 3) {
@@ -1525,11 +1526,13 @@ MuseBatchNonCowQ8Plan plan_muse_batch_swa_q8_noncow(const metal_detail::MetalHwT
                                                     int n_slots, int n_kv, int max_m_tot,
                                                     int64_t max_klen, int max_splits_by_buf) noexcept {
     MuseBatchNonCowQ8Plan out{};
-    const bool pro_64g = autotune && !force_m3 &&
-                         (fmt == MuseKvFmt::Q8_0) && use_devq && (gqa == 16) &&
+    const bool tier_ok = autotune && !force_m3 && (fmt == MuseKvFmt::Q8_0) && use_devq && (gqa == 16);
+    const bool pro_64g = tier_ok &&
                          metal_detail::is_apple10_pro_64g_tier(topo) &&
                          !metal_detail::is_apple10_ultra_96g_tier(topo);
-    if (!pro_64g || n_slots < 2 || n_kv < 1 || max_m_tot < 64 || max_klen < 1024) {
+    const bool ultra_96g = tier_ok && metal_detail::is_apple10_ultra_96g_tier(topo);
+    const int min_m_tot = ultra_96g ? 32 : 64;
+    if ((!pro_64g && !ultra_96g) || n_slots < 2 || n_kv < 1 || max_m_tot < min_m_tot || max_klen < 1024) {
         return out;
     }
 
@@ -1547,7 +1550,9 @@ MuseBatchNonCowQ8Plan plan_muse_batch_swa_q8_noncow(const metal_detail::MetalHwT
     int splits = 1;
     if (max_splits_by_buf > 1) {
         // Floor division matches plan_muse_cow_pfx_q8 / plan_solo_attn_q8_devq:
-        // 4x32k (base=8) -> 10 (80 TGs), 8x32k (base=16) -> 5 (80 TGs), 16x32k (base=32) -> 2 (64 TGs).
+        // Pro 20c (min_m=64): 4x32k (base=8) -> 10 (80 TGs), 8x32k (base=16) -> 5 (80 TGs), 16x32k (base=32) -> 2 (64 TGs).
+        // Ultra 64c (min_m=32): 4x32k m=96 (base=16) -> 16 (256 TGs), 8x32k m=64 (base=16) -> 16 (256 TGs),
+        //                       16x32k m=32/48 (base=32) -> 8 (256 TGs); m_tot < 32 stays on Baseline q16_k32.
         const int want = std::max(1, target_tgs / base_tgs);
         const int by_k = int(std::max<int64_t>(1, max_klen / 128));
         splits = std::clamp(want, 1, std::min({16, by_k, max_splits_by_buf}));

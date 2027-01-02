@@ -806,6 +806,10 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bo
         if (is_apple10_ultra_96g_tier(topo)) apply_exact_apple10_ultra_96g(d);
         if (is_muse_glimmer) {
             d.df2_head_slice_2seg = false;
+            if (is_apple10_ultra_96g_tier(topo)) {
+                d.muse_batch_df2_max_c = 16;
+                d.muse_batch_df2_max_r = 32;
+            }
         }
         if (is_apple10_pro_64g_tier(topo) && !is_apple10_ultra_96g_tier(topo) && !is_muse_glimmer) {
             d.draft_screen = true;
