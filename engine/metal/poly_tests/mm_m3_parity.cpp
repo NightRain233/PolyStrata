@@ -130,6 +130,7 @@ int test_msl31_compile_gate() {
         "poly_dq_m3_q4_K", "poly_dq_m3_iq3_xxs", "poly_dq_m3_nvfp4", "poly_dq_m3_q8_0",
         "poly_gemm_m3_half_half_16_32_1", "poly_gemm_m3_half_half_16_64_2",
         "poly_gemm_m3_half_half_32_64_4", "poly_gemm_m3_half_half_64_32_4", "poly_gemm_m3_half_half_64_64_4",
+        "poly_gemm_m3_slice_half_half_64_64_4",
         "poly_gemm_m3_half_bfloat_f16_16_32_1", "poly_gemm_m3_half_bfloat_f16_16_64_2",
         "poly_gemm_m3_half_bfloat_f16_32_64_4", "poly_gemm_m3_half_bfloat_f16_64_32_4",
         "poly_gemm_m3_half_bfloat_f16_64_64_4",

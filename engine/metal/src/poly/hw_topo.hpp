@@ -276,6 +276,12 @@ inline bool metal_large_prompt_batch_scratch_enabled(const MetalHwTopo& topo,
 
 inline bool metal_large_prompt_batch_scratch_enabled() noexcept;
 
+/// Memory-safe FP16 N-slice cap predicate: true on non-Apple10 or <= 24 GiB host RAM so transient
+/// DqStore slices stay bounded (<= 16 MiB for K <= 8192, <= 24 MiB for K > 8192) and avoid swap spikes.
+inline bool is_fp16_slice_low_ram_or_non_a10(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
+    return !topo.is_apple10 || (ram_bytes > 0 && ram_bytes <= (uint64_t(24) << 30));
+}
+
 /// Union of hardware-verified Apple10 >= 64 GiB overlays (Pro 16..24c >= 64 GiB and Ultra >= 48c >= 96 GiB).
 inline bool is_apple10_verified_tier(const MetalHwTopo& topo) noexcept {
     return is_apple10_pro_64g_tier(topo) || is_apple10_ultra_96g_tier(topo);
