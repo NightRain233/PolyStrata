@@ -1907,17 +1907,16 @@ def make_handler(svc: Service):
             if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
                 self._json(503, {"error": {"message": "the engine is not running"}})
                 return
-            _srv().refresh_minicpmo_state(svc)
-            if svc.has_mtp and not _srv().request_asks_sampling(svc.shared, svc.sampling_defaults):
-                card_defaults = {}
-            elif getattr(svc, "minicpmo", False):
-                card_defaults = {} if _srv().asks_greedy(svc.shared, svc.sampling_defaults) else _srv().minicpmo_sampling(False)
-            else:
-                card_defaults = _srv().model_card_sampling(
-                    svc.model_arch, True, greedy=_srv().asks_greedy(svc.shared, svc.sampling_defaults),
-                )
-            defaults = {**card_defaults,
-                        **svc.sampling_defaults, **svc.shared}
+            is_minicpmo = bool(_srv().refresh_minicpmo_state(svc))
+            defaults = _srv().resolve_default_sampling(
+                arch=_srv().resolve_service_arch(svc),
+                thinking=True,
+                sampling_defaults=svc.sampling_defaults,
+                shared=svc.shared,
+                minicpmo=is_minicpmo,
+                minicpmo_card=_srv().minicpmo_sampling(False) if is_minicpmo else None,
+                fallback_generic=svc._is_poly_engine(),
+            )
             names = {"repetition_penalty": "repeat_penalty", "penalty_last_n": "repeat_last_n"}
             params = {names.get(k, k): v for k, v in defaults.items()
                       if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",

@@ -113,8 +113,8 @@ def fit_floor(ctx: int) -> int:
 
 
 # #123: what closes the thinking when it reaches reasoning_budget_tokens (the model's own end-of-thinking tag after it)
-# #1053 (opt-in "reasoning_close_retry": true): a reply that ends on its stop token still inside <think>, with no answer
-# and no call, is continued once with the thinking closed (the same way the budget's wrap-up closes it)
+# #1053 ("reasoning_close_retry", default true; false turns it off): a reply that ends on its stop token still inside
+# <think>, with no answer and no call, is continued once with the thinking closed (the same way the budget's wrap-up closes it)
 REASONING_CLOSE = "\n</think>\n\n"
 
 
@@ -145,9 +145,10 @@ GRAMMAR_TOOL_KEY = "_strata_gtool"
 GRAMMAR_REPLAY_KEY = "_strata_greplay"
 
 
-# #728: opt-in handling of reasoning that loops (which the single-token guard above cannot see).
-# "stop" ends the reply; "recover" (or true) swaps the xhigh instruction for low and keeps going.
-# "wrap" also detects repeated short lines and closes the thinking without changing sampling. Default: false.
+# #728: handling of reasoning that loops (which the single-token guard above cannot see).
+# "stop" (or "abort") ends the reply; "recover" (or true) swaps the xhigh instruction for low and keeps going.
+# "wrap" (default) also detects repeated short lines and verbatim cycles and closes the thinking without changing
+# sampling; false or "off" disables it.
 HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 
 
@@ -157,7 +158,7 @@ LOW_EFFORT = EFFORT_TEXT["low"]
 LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning (at a clean parser boundary)
 
 
-LOOP_WRAP_CHECK_EVERY = 128      # faster cadence in opt-in "wrap" mode so short hesitation loops wrap early
+LOOP_WRAP_CHECK_EVERY = 128      # faster cadence in "wrap" mode so short hesitation loops wrap early
 
 
 LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-word passages seen three times
@@ -296,171 +297,60 @@ _DEGENERATE_SIG_ROTATE = 256
 
 
 class DegenerateLoopGuard:
-    """Conservative circuit breaker for 3-bit malformed tool-call / orphan structural-tag loops during
+    """Backwards-compatible wrapper around `serve.server_parts.loop_guard.UnifiedLoopGuard` for
     answering (`content`) and tool-call (`call`/`json`/`invoke`) phases.
 
-    Triggers only on:
-      (a) >= 8 consecutive orphan/malformed structural tags (</think>, </reasoning>, <tool_call>,
-          </tool_call>, <tool_call>bash>, </function>, </parameter>, </invoke>),
-      (b) exact verbatim repeating token n-gram (period 1..128, span = max(128, 3 * period)) whose
-          repeating unit carries an LLM structural/tool tag (including across the cycle boundary),
-          or repeats non-trivial content after malformed `<tool_call>` markup, or
-      (c) after malformed `<tool_call>` markup, >= 4 `</reasoning>`/`</think>` closers AND >= 4 nested
-          `<tool_call>` tags inside the same unclosed tool call (catches non-verbatim alternating loops).
-
-    Designed for zero false positives on valid code, nested braces, indentation, JSON arrays,
-    markdown tables (including valid `write` tool calls with repetitive JSON/markdown rows),
-    repeated test assertions, HTML/JSX tags, and Chinese/English prose."""
+    Returns a compact reason string (or None), keeping direct callers and tests compatible while
+    sharing a single implementation with `UnifiedLoopGuard`."""
 
     def __init__(self, tok):
-        self._tok = tok
-        self._ids: list[int] = []
-        self._text: str = ""
-        self.has_malformed_tool: bool = False
-        self._in_call: bool = False
-        self._call_tail: str = ""
-        self._nested_think_closers: int = 0
-        self._nested_tool_opens: int = 0
-        self._abs_pos: int = 0
-        self._sig_cur: dict[tuple[int, ...], int] = {}
-        self._sig_prev: dict[tuple[int, ...], int] = {}
+        from serve.server_parts.loop_guard import UnifiedLoopGuard
+        self._guard = UnifiedLoopGuard(
+            tok,
+            repeat_stop_tokens=0,
+            enable_content_guard=True,
+            enable_reasoning_cycles=False,
+            check_stride=1,
+        )
+
+    @property
+    def has_malformed_tool(self) -> bool:
+        return self._guard.has_malformed_tool
+
+    @has_malformed_tool.setter
+    def has_malformed_tool(self, value: bool) -> None:
+        self._guard.has_malformed_tool = bool(value)
+
+    @property
+    def _abs_pos(self) -> int:
+        return self._guard._abs_pos
+
+    @property
+    def _sig_cur(self) -> dict[tuple[int, ...], int]:
+        return self._guard._sig_cur
+
+    @property
+    def _sig_prev(self) -> dict[tuple[int, ...], int]:
+        return self._guard._sig_prev
 
     def fast_path_ok(self) -> bool:
-        """True when plain-text tokens without '<', '>', or '[' cannot trigger loop termination."""
-        return (
-            not self.has_malformed_tool
-            and not self._in_call
-            and "<" not in self._text
-            and "[|" not in self._text
-        )
-
-    def _record_sig_at(self, ids: list[int], end_idx: int) -> int | None:
-        """Record the 8-point strided signature ending at `ids[end_idx]` and return its previous
-        absolute position if seen within the two-generation rolling window (>= 256 tokens)."""
-        sig = (
-            ids[end_idx],
-            ids[end_idx - 1],
-            ids[end_idx - 2],
-            ids[end_idx - 3],
-            ids[end_idx - 16],
-            ids[end_idx - 32],
-            ids[end_idx - 64],
-            ids[end_idx - 85],
-        )
-        cur = self._sig_cur
-        prev = cur.get(sig)
-        if prev is None:
-            prev = self._sig_prev.get(sig)
-        pos = self._abs_pos
-        cur[sig] = pos
-        if len(cur) >= _DEGENERATE_SIG_ROTATE:
-            self._sig_prev = cur
-            self._sig_cur = {}
-        return prev
+        """True when plain-text tokens without '<', '>', or '[' cannot trigger structural loop termination."""
+        return self._guard.fast_path_ok()
 
     def record_plain_batch(self, token_ids, text: str) -> None:
         """Mirror per-token _ids and _text tracking for a plain content burst."""
-        if token_ids:
-            ids = self._ids
-            old_len = len(ids)
-            ids.extend(token_ids)
-            new_len = len(ids)
-            for end_idx in range(old_len, new_len):
-                self._abs_pos += 1
-                if end_idx + 1 >= _DEGENERATE_SIG_SPAN:
-                    self._record_sig_at(ids, end_idx)
-            if new_len > _DEGENERATE_LOOP_KEEP * 2:
-                del ids[:-_DEGENERATE_LOOP_KEEP]
-        if text:
-            self._text = (self._text + text)[-1024:]
+        self._guard.feed_plain_batch(token_ids, text, state="content", check_cycles=False)
 
     def reset(self) -> None:
-        self._ids.clear()
-        self._text = ""
-        self.has_malformed_tool = False
-        self._in_call = False
-        self._call_tail = ""
-        self._nested_think_closers = 0
-        self._nested_tool_opens = 0
-        self._abs_pos = 0
-        self._sig_cur.clear()
-        self._sig_prev.clear()
+        self._guard.reset()
 
     def feed(self, token_id: int, piece: str, *, state: str, malformed_tool: bool = False) -> str | None:
         if state not in ("content", "call", "json", "invoke"):
             return None
-        ids = self._ids
-        ids.append(token_id)
-        if len(ids) > _DEGENERATE_LOOP_KEEP * 2:
-            del ids[:-_DEGENERATE_LOOP_KEEP]
-        self._abs_pos += 1
-        n_ids = len(ids)
-        sig_prev = self._record_sig_at(ids, n_ids - 1) if n_ids >= _DEGENERATE_SIG_SPAN else None
-        if piece:
-            self._text = (self._text + piece)[-1024:]
-        if malformed_tool:
-            self.has_malformed_tool = True
-        elif ">" in piece and "<tool_call>" in self._text[-96:].lower():
-            if _MALFORMED_TOOL_OPEN_RE.search(self._text[-96:]):
-                self.has_malformed_tool = True
-
-        # Track nested structural-tag storms inside an unclosed tool call after malformed markup
-        if state in ("call", "json", "invoke"):
-            if not self._in_call:
-                self._in_call = True
-                self._call_tail = ""
-                self._nested_think_closers = 0
-                self._nested_tool_opens = 0
-            elif piece:
-                prev_tail = self._call_tail
-                combined = prev_tail + piece
-                if self.has_malformed_tool and ">" in piece:
-                    cut = len(prev_tail)
-                    for m in _NESTED_THINK_CLOSE_RE.finditer(combined):
-                        if m.end() > cut:
-                            self._nested_think_closers += 1
-                    for m in _NESTED_TOOL_OPEN_RE.finditer(combined):
-                        if m.end() > cut:
-                            self._nested_tool_opens += 1
-                    if (self._nested_think_closers >= DEGENERATE_NESTED_TAG_LIMIT
-                            and self._nested_tool_opens >= DEGENERATE_NESTED_TAG_LIMIT):
-                        return (f"nested_malformed_tool_loop("
-                                f"thinks={self._nested_think_closers},calls={self._nested_tool_opens})")
-                self._call_tail = combined[-32:]
-        elif self._in_call:
-            self._in_call = False
-            self._call_tail = ""
-            self._nested_think_closers = 0
-            self._nested_tool_opens = 0
-
-        # (a) Consecutive orphan / malformed structural tags (only check when a tag closes)
-        if ">" in piece:
-            tag_run = trailing_orphan_structural_tags(self._text, DEGENERATE_ORPHAN_TAG_LIMIT)
-            if tag_run >= DEGENERATE_ORPHAN_TAG_LIMIT:
-                return f"orphan_structural_tags({tag_run})"
-
-        # (b) Exact repeating token n-gram loop (period 1..128, span = max(128, 3 * period))
-        # Every valid repeating suffix has overlap (span - p) >= 86 tokens, so its 8-point strided
-        # signature MUST have occurred within the last 128 tokens (zero false negatives).
-        if (
-            n_ids >= DEGENERATE_LOOP_WINDOW
-            and sig_prev is not None
-            and (self._abs_pos - sig_prev) <= DEGENERATE_LOOP_MAX_PERIOD
-        ):
-            found = _find_primitive_suffix_period(
-                ids,
-                DEGENERATE_LOOP_MAX_PERIOD,
-                DEGENERATE_LOOP_MIN_CYCLES,
-                DEGENERATE_LOOP_WINDOW,
-            )
-            if found is not None:
-                p, span = found
-                unit = self._tok.decode(ids[-p:])
-                if _LOOP_STRUCT_TAG_RE.search(unit + unit):
-                    return f"repeating_tag_loop(period={p},tokens={span})"
-                if self.has_malformed_tool and unit.strip() and not _TRIVIAL_LOOP_UNIT_RE.fullmatch(unit):
-                    return f"repeating_tool_loop(period={p},tokens={span})"
-        return None
+        hit = self._guard.feed(token_id, piece, state=state, malformed_tool=malformed_tool)
+        if hit is None:
+            return None
+        return hit.detail or hit.summary()
 
 
 _CJK_CHARS = r"\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af"

@@ -965,8 +965,8 @@ void test_metal_w1_w2_w3([[maybe_unused]] const std::string& tmp) {
                 md::set_metal_force_m3_override_for_test(0);
                 CHECK(std::fabs(eng_opt->default_dcut_min_slope() - 0.002) < 1e-9,
                       "Track1 verified Apple10 Muse must return default_dcut_min_slope() == 0.002");
-                CHECK(eng_opt->default_solo_leviathan_dcut(),
-                      "Track1 verified Apple10 Muse must return default_solo_leviathan_dcut() == true");
+                CHECK(!eng_opt->default_solo_leviathan_dcut(),
+                      "Track1 verified Apple10 Muse must keep default_solo_leviathan_dcut() == false");
                 // Non-Muse base Engine virtual defaults stay untouched (0.16 / false).
                 CHECK(std::fabs(eng_opt->Engine::default_dcut_min_slope() - 0.16) < 1e-9,
                       "Track1 base Engine::default_dcut_min_slope() must remain 0.16");
@@ -977,16 +977,21 @@ void test_metal_w1_w2_w3([[maybe_unused]] const std::string& tmp) {
                       "Track1 metal_optimize=false must fall back to 0.16");
                 CHECK(!eng_noopt->default_solo_leviathan_dcut(),
                       "Track1 metal_optimize=false must fall back to false");
-                // Explicit STRATA_POLY_LEVIATHAN_DCUT=0 overrides model_default; unset follows true.
+                // Unset stays false; explicit STRATA_POLY_LEVIATHAN_DCUT=1 still overrides; =0 keeps false.
                 {
                     ScopedEnvVar env_unset("STRATA_POLY_LEVIATHAN_DCUT", nullptr);
+                    CHECK(!leviathan_dcut_enabled(eng_opt->default_solo_leviathan_dcut()),
+                          "Track1 unset STRATA_POLY_LEVIATHAN_DCUT must evaluate false");
+                }
+                {
+                    ScopedEnvVar env_on("STRATA_POLY_LEVIATHAN_DCUT", "1");
                     CHECK(leviathan_dcut_enabled(eng_opt->default_solo_leviathan_dcut()),
-                          "Track1 unset STRATA_POLY_LEVIATHAN_DCUT must follow model_default=true");
+                          "Track1 explicit STRATA_POLY_LEVIATHAN_DCUT=1 must still override");
                 }
                 {
                     ScopedEnvVar env_off("STRATA_POLY_LEVIATHAN_DCUT", "0");
                     CHECK(!leviathan_dcut_enabled(eng_opt->default_solo_leviathan_dcut()),
-                          "Track1 explicit STRATA_POLY_LEVIATHAN_DCUT=0 must override model_default=true");
+                          "Track1 explicit STRATA_POLY_LEVIATHAN_DCUT=0 must stay false");
                 }
                 // STRATA_METAL_AUTOTUNE=0 rollback -> 0.16 / false.
                 md::set_metal_autotune_override_for_test(0);

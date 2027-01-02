@@ -29,7 +29,7 @@ class ResearchRun(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         tok = ByteTokenizer()
-        cls.engine = Recorder(tok, "an answer", max_context=8192)
+        cls.engine = Recorder(tok, "</think>an answer", max_context=8192)
         cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         cls.httpd = serve(cls.svc, port=0)
         cls.url = f"http://127.0.0.1:{cls.httpd.server_address[1]}"

@@ -1387,7 +1387,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.q6n8_wide_head_r256 == ultra_96g);
     CHECK(d.df2_head_q6k_n8_wide == ultra_96g);
     CHECK(d.moe_gu_f16_tn16 == ultra_96g);
-    CHECK(d.moe_gu_f16_k256 == ultra_96g);
+    CHECK(!d.moe_gu_f16_k256);
     CHECK(d.dense_a10_b64 == (pro_64g || ultra_96g));
     CHECK(d.gr_a10_b32_r127 == ultra_96g);
     CHECK(d.qsa_a10_q8_mpp == ultra_96g);
@@ -1835,7 +1835,7 @@ void test_gate1_tier_defaults_matrix() {
     if (parse_optional_bool_env("STRATA_METAL_Q6N8_WIDE_HEAD_R256") < 0) CHECK(q6n8_wide_head_r256_flag_on());
     if (parse_optional_bool_env("STRATA_METAL_DF2_HEAD_Q6K_N8_WIDE") < 0) CHECK(df2_head_q6k_n8_wide_flag_on());
     if (parse_optional_bool_env("STRATA_METAL_MOE_GU_F16_TN16") < 0) CHECK(moe_gu_f16_tn16_flag_on());
-    if (parse_optional_bool_env("STRATA_METAL_MOE_GU_F16_K256") < 0) CHECK(moe_gu_f16_k256_flag_on());
+    if (parse_optional_bool_env("STRATA_METAL_MOE_GU_F16_K256") < 0) CHECK(!moe_gu_f16_k256_flag_on());
     if (parse_optional_bool_env("STRATA_METAL_DENSE_A10_B64") < 0) CHECK(dense_a10_b64_flag_on());
     if (parse_optional_bool_env("STRATA_METAL_GR_A10_B32_DEVLO") < 0) CHECK(gr_a10_b32_devlo_flag_on());
     if (parse_optional_bool_env("STRATA_METAL_GR_A10_B32_R127") < 0) CHECK(gr_a10_b32_r127_flag_on());
@@ -2726,7 +2726,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         if (parse_optional_bool_env("STRATA_METAL_MOE_GU_F16_TN16") < 0)
             CHECK(moe_gu_f16_tn16_flag_on() == expect_ultra);
         if (parse_optional_bool_env("STRATA_METAL_MOE_GU_F16_K256") < 0)
-            CHECK(moe_gu_f16_k256_flag_on() == expect_ultra);
+            CHECK(!moe_gu_f16_k256_flag_on());
         if (parse_optional_bool_env("STRATA_METAL_DENSE_A10_B64") < 0)
             CHECK(dense_a10_b64_flag_on() == (expect_pro || expect_ultra));
         if (parse_optional_bool_env("STRATA_METAL_QSA_A10_Q8_MPP") < 0)
@@ -2781,7 +2781,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         CHECK(d_now.q6n8_wide_head_r256 == expect_ultra);
         CHECK(d_now.df2_head_q6k_n8_wide == expect_ultra);
         CHECK(d_now.moe_gu_f16_tn16 == expect_ultra);
-        CHECK(d_now.moe_gu_f16_k256 == expect_ultra);
+        CHECK(!d_now.moe_gu_f16_k256);
         CHECK(d_now.dense_a10_b64 == (expect_pro || expect_ultra));
         CHECK(d_now.gr_a10_b32_r127 == expect_ultra);
         CHECK(d_now.qsa_a10_q8_mpp == expect_ultra);

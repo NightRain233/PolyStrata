@@ -329,12 +329,12 @@ void test_leviathan_dcut_autotune_rollback() {
     CudaTierContext ctx_part{};
     ctx_part.all_cached = false;
 
-    // 1) sm120-96g-linux: solo leviathan_dcut_enabled() defaults ON when unset + autotune=1,
-    //    while C>=2 batch guard leviathan_dcut_explicit_env_enabled() stays OFF unless explicitly opted in!
+    // 1) sm120-96g-linux: solo_leviathan_dcut defaults OFF (eliminates non-F0-measurable TVD distortion);
+    //    both solo and C>=2 batch stay OFF when unset, while explicit STRATA_POLY_LEVIATHAN_DCUT=1 opt-in works!
     set_active_cuda_tier_defaults(cuda_tier_defaults(t96, ctx_res, true));
     set_var(kEnv, nullptr);
     leviathan_dcut_reset_env_cache_for_test();
-    CHECK(leviathan_dcut_enabled());
+    CHECK(!leviathan_dcut_enabled());
     CHECK(!leviathan_dcut_explicit_env_enabled());
     CHECK(resolve_cuda_default_dcut_min_slope(active_cuda_tier_defaults(), true) == 0.02);
     CHECK(resolve_cuda_default_dcut_min_slope(active_cuda_tier_defaults(), false) == 0.16);
@@ -356,7 +356,7 @@ void test_leviathan_dcut_autotune_rollback() {
 
     set_var(kEnv, nullptr);
     leviathan_dcut_reset_env_cache_for_test();
-    CHECK(leviathan_dcut_enabled());
+    CHECK(!leviathan_dcut_enabled());
     CHECK(!leviathan_dcut_explicit_env_enabled());
     set_cuda_autotune_override_for_test(0);
     CHECK(!leviathan_dcut_enabled());

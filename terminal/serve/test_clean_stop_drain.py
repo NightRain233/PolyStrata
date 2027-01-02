@@ -224,11 +224,15 @@ class FakeSoloStrataEngine(StrataEngine):
         return f"DONE {len(emitted)} {len(cur['ids'])} 1.0 1.0 {fin} {row['reused']}"
 
 
-def _deterministic_model(tok: CleanStopTokenizer, thought: str, answer: str):
+def _deterministic_model(tok: CleanStopTokenizer, thought: str, answer: str, *, parse_thought_special: bool = True):
     """Stateful continuation oracle matching WindowEngine's deterministic prefix semantics."""
     end = tok.encode("<|im_end|>", parse_special=True)
     wrap = tok.encode(REASONING_WRAP_UP, parse_special=True)
-    full = tok.encode(thought + "</think>\n\n" + answer, parse_special=True) + end
+    if parse_thought_special:
+        full = tok.encode(thought + "</think>\n\n" + answer, parse_special=True) + end
+    else:
+        full = (tok.encode(thought, parse_special=False, plain=[(0, len(thought))])
+                + tok.encode("</think>\n\n" + answer, parse_special=True) + end)
     ans = tok.encode(answer, parse_special=True) + end
     base: list[int] | None = None
 
@@ -603,15 +607,16 @@ class CleanStopDrainTests(unittest.TestCase):
             self.assertIsNotNone(cfg)
             backstop = 20 + len(cfg.get("inject_ids") or cfg["end_ids"]) + 4
 
-            # Prefix of exact length `backstop` tokens (contains quoted `</think>` to mirror engine disarm),
+            # Prefix of exact length `backstop` tokens (contains literal quoted `</think>` text, not the special token),
             # immediately followed by pure CJK '中文测试' so byte 0 of '中' is the 1 in-flight token!
             quoted = 'Saw "`</think>`" here. '
-            pad_len = backstop - len(self.tok.encode(quoted, parse_special=True))
+            pad_len = backstop - len(self.tok.encode(quoted, parse_special=False, plain=[(0, len(quoted))]))
             self.assertGreater(pad_len, 0)
             thought = quoted + ("x" * pad_len) + "中文测试继续思考。" * 3
             answer = "最终回答。"
 
-            svc, eng = self._make_service(_deterministic_model(self.tok, thought, answer), in_flight_k=1)
+            svc, eng = self._make_service(_deterministic_model(self.tok, thought, answer, parse_thought_special=False),
+                                          in_flight_k=1)
             eng.info = {"think_budget": 1}
             events = list(svc.run(self.prompt, True, [], 400, {"reasoning_budget_tokens": 20}, threading.Event()))
             reasoning, content, done = _collect_text(events)

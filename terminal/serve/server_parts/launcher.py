@@ -942,11 +942,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     )
     if max_cb is None:
         max_cb = 0
-    loops = cfg.get("reasoning_loop_recovery", False)  # #728: opt-in
-    if loops is True:
-        loops = "recover"
-    if loops is not False and loops not in ("stop", "recover", "wrap"):
-        raise ValueError(f"\"reasoning_loop_recovery\" must be false, \"stop\", \"recover\" or \"wrap\", not {loops!r}")
+    from serve.server_parts.loop_guard import normalize_reasoning_loop_recovery
+    loops = normalize_reasoning_loop_recovery(cfg)
     try:
         timeout = float(cfg.get("before_load_timeout_s") or _srv().BEFORE_LOAD_TIMEOUT_S)
     except (TypeError, ValueError):
@@ -982,7 +979,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "fit_max_tokens": over["fit_max_tokens"] if "fit_max_tokens" in over else cfg.get("fit_max_tokens") is not False,
         "min_answer_tokens": min_answer,
         "proactive_turn_precommit": proactive_precommit,
-        "reasoning_close_retry": cfg.get("reasoning_close_retry") is True,   # #1053: opt-in, off by default
+        "reasoning_close_retry": cfg.get("reasoning_close_retry") is not False,  # #1053: default on; false opts out
         "drop_oldest": cfg.get("drop_oldest") is True,                       # #17: opt-in, off by default
         "truncate_middle": cfg.get("truncate_middle") is True,               # opt-in, off by default
         "preserve_thinking": cfg.get("preserve_thinking") is True,           # #25: opt-in, off by default
@@ -1016,11 +1013,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "before_load_ignore_failure": cfg.get("before_load_ignore_failure") is True,
         "before_load_strict": cfg.get("before_load_strict") is True,
         "memory_debug": bool(_srv().os.environ.get("STRATA_MEMORY_DEBUG")) or cfg.get("memory_debug") is True,
-        # 0.1.45: the model card's sampling (MODEL_CARD_SAMPLING) for the Strata project's families and Qwen4 on
-        # strata-poly (which declares "arch": "qwen4exp"); other models on strata-poly have no "arch" and keep
-        # their own defaults
-        "model_arch": "qwen4exp" if cfg.get("arch") == "qwen4exp" else (
-            None if _srv().poly_engine(cfg) else cfg.get("arch") or "qwen4exp"),
+        # Preserve canonical model_arch for all strata-poly and strata families (no suppression to None).
+        "model_arch": _srv().resolve_config_model_arch(cfg, poly=_srv().poly_engine(cfg)),
         "answer_room": cfg.get("answer_room") is not False,                 # 0.1.45: see ANSWER_ROOM_MIN_CAP
     }
 
@@ -2173,8 +2167,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.offline = a.offline
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
-    if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
-        svc.model_arch = cfg.get("arch") or "qwen4exp"
+    if a.engine == "strata":                            # the model card's sampling when nothing else is said (see ARCH_SAMPLING_REGISTRY)
+        svc.model_arch = _srv().resolve_config_model_arch(cfg, poly=_srv().poly_engine(cfg))
         svc.set_family("hy4" if svc.hy4 else "muse_glimmer" if svc.call_format == "muse_glimmer"
                        else "inkling" if svc.call_format == "inkling"
                        else "qwen4" if svc.qwen4 else "mistral" if svc.call_format == "mistral" else None)
@@ -2196,10 +2190,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     # some of the same attributes from the config as the Strata project's server does
     svc.overrides, svc.cfg_overrides = overrides, cfg_overrides
     svc.apply_settings(settings)                        # (the lines below say some of them; applied again before serve())
-    if a.engine != "strata" or (_srv().poly_engine(cfg) and cfg.get("arch") != "qwen4exp"):
+    if a.engine != "strata":
         svc.model_arch = None
     svc.answer_room = cfg.get("answer_room") is not False
-    svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is not False  # #1053: default on; false opts out
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (_srv().os.path.abspath(_srv().os.path.join(cfg.get("cwd") or ".", v))
                     if k in ("exe", "diffusion_model", "vae", "llm", "out_dir") and isinstance(v, str)

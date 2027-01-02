@@ -1888,7 +1888,8 @@ class SamplingKeys(unittest.TestCase):
         self.assertFalse([k for k in self.keys(turn_at=120) if k.startswith("turn_at=")])   # StrataEngine.turn_key
 
     def test_penalty_window(self):
-        self.assertIn("penalty_last_n=64", self.keys(presence_penalty=1.5))
+        self.assertIn("penalty_last_n=4096", self.keys(presence_penalty=1.5))
+        self.assertIn("penalty_last_n=-1", StrataEngine.sampling_keys({"presence_penalty": 1.5}, poly=True).split())
         self.assertIn("penalty_last_n=4096", self.keys(repetition_penalty=1.1, penalty_last_n=4096))
         self.assertFalse([k for k in self.keys(temperature=0.7) if k.startswith("penalty")])
 
@@ -5337,9 +5338,16 @@ class ReasoningCloseRetry(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.loads(r.read().decode())["choices"][0]
 
-    def test_off_by_default_the_reply_stays_empty(self):
+    def test_on_by_default_and_explicit_off_stays_empty(self):
+        self.assertIs(self.svc.reasoning_close_retry, True)
+        c_default = self.chat()
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertEqual(c_default["message"]["content"], EndsInsideThinkingEngine.ANSWER)
+
+        self.engine.prompts.clear()
+        self.svc.reasoning_close_retry = False
         c = self.chat()
-        self.assertEqual(self.engine.prompts.__len__(), 1)
+        self.assertEqual(len(self.engine.prompts), 1)
         self.assertFalse(c["message"].get("content"))
 
     def test_on_it_closes_the_thinking_once_and_answers(self):
@@ -5368,6 +5376,87 @@ class ReasoningCloseRetry(unittest.TestCase):
         self.assertEqual(c["message"]["reasoning_content"], 'two plus two is "4"')
 
 
+class StrayOpenerEngine(EndsInsideThinkingEngine):
+    """Asked not to think, the reply opens with a `<tool_call>` that opens no call and reasons with no </think>; the
+    retry (its second prompt) gets the answer."""
+    THOUGHT = "<tool_call>Let me think: two plus two is four."
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.prompts.append(list(ids))
+        text = self.ANSWER if len(self.prompts) > 1 else self.THOUGHT
+        for t in (self.tok.encode(text) + self.tok.encode("<|im_end|>", parse_special=True))[:max_new]:
+            if cancel.is_set():
+                return
+            yield t
+
+
+class StrayOpenerCloseRetry(ReasoningCloseRetry):
+    """#1053 also for a reply that may not think but opened its reasoning with a stray `<tool_call>`."""
+
+    def setUp(self):
+        super().setUp()
+        self.engine = StrayOpenerEngine(self.tok)
+        self.svc.engine = self.engine
+
+    def chat(self):
+        body = {"model": "m", "messages": [{"role": "user", "content": "2+2?"}], "max_tokens": 300,
+                "chat_template_kwargs": {"enable_thinking": False}}
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode())["choices"][0]
+
+    def test_on_it_closes_the_thinking_once_and_answers(self):
+        self.svc.reasoning_close_retry = True
+        c = self.chat()
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertEqual(c["message"]["content"], StrayOpenerEngine.ANSWER)
+        self.assertEqual(c["message"]["reasoning_content"].strip(), "Let me think: two plus two is four.")
+
+    test_a_reply_that_answered_is_not_touched = None
+    test_a_reply_that_closed_its_thinking_right_after_a_quote_is_not_touched = None
+
+
+class StrayOpenerInlineCallEngine(StrayOpenerEngine):
+    """Asked not to think, the reply opens with a stray `<tool_call>`, reasons, and writes its real call on the same line."""
+    THOUGHT = ("<tool_call>Read the function first.<tool_call>\n<function=grep>\n<parameter=pattern>\nbudgetToolResultContent\n"
+               "</parameter>\n<parameter=path>\napps/computer/tools/pi-mcp.mjs\n</parameter>\n</function>\n</tool_call>")
+
+
+class StrayOpenerInlineCall(unittest.TestCase):
+    """The real call after a stray reply's reasoning, on the same line, is the reply's call (no retry needed)."""
+
+    def setUp(self):
+        self.tok = ByteTokenizer()
+        self.engine = StrayOpenerInlineCallEngine(self.tok)
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def test_the_call_is_read(self):
+        self.assertIs(self.svc.reasoning_close_retry, True)
+        tools = [{"type": "function", "function": {"name": "grep", "parameters": {"type": "object", "properties": {
+            "pattern": {"type": "string"}, "path": {"type": "string"}}}}}]
+        body = {"model": "m", "messages": [{"role": "user", "content": "find it"}], "max_tokens": 600, "tools": tools,
+                "chat_template_kwargs": {"enable_thinking": False}}
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            c = json.loads(r.read().decode())["choices"][0]
+        self.assertEqual(len(self.engine.prompts), 1)
+        self.assertEqual(c["finish_reason"], "tool_calls")
+        self.assertNotIn("<tool_call>", c["message"].get("content") or "")
+        self.assertEqual(c["message"]["reasoning_content"].strip(), "Read the function first.")
+        [tc] = c["message"]["tool_calls"]
+        self.assertEqual(tc["function"]["name"], "grep")
+        self.assertEqual(json.loads(tc["function"]["arguments"]),
+                         {"pattern": "budgetToolResultContent", "path": "apps/computer/tools/pi-mcp.mjs"})
+
+
 class ThinkingBudget(unittest.TestCase):
     """#123: reasoning_budget_tokens (opt-in): at the budget the thinking is wrapped up and the model answers,
     continuing from the prompt plus what it generated plus the wrap-up (a prefix the engine already holds)."""
@@ -5376,6 +5465,7 @@ class ThinkingBudget(unittest.TestCase):
         self.tok = ByteTokenizer()
         self.engine = ThinkingEngine(self.tok)
         self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc.reasoning_loop_recovery = False  # synthetic repeated filler thought tests budget, not loop guard
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
@@ -5707,6 +5797,7 @@ class ForcedToolChoice(unittest.TestCase):
         self.tok = ByteTokenizer()
         self.engine = CallingEngine(self.tok)
         self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc.reasoning_loop_recovery = False  # synthetic repeated filler thought tests tool_choice, not loop guard
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 

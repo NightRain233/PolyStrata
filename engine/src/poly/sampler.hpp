@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -168,10 +169,23 @@ struct Sampling {
     float top_p = 1.f, min_p = 0.f;
     int top_k = 20;            // 0: no limit
     int penalty_last_n = 0;
+    size_t penalty_from = 0;   // first history index eligible for penalties (excludes prompt tokens [0, penalty_from))
     float penalty_repeat = 1.f, penalty_freq = 0.f, penalty_present = 0.f;
     unsigned long long seed = 0;
     std::vector<std::pair<int32_t, float>> logit_bias;   ///< per-request (token_id, bias) pairs (#436); <= -100 excludes
 };
+
+/// Parse non-negative decimal integer `pen_from=<int64>` wire parameter.
+/// Rejects empty strings, leading whitespace/signs, non-digits, trailing garbage, or int64 overflow.
+inline bool parse_pen_from(const char* v, int64_t& out) noexcept {
+    if (!v || v[0] < '0' || v[0] > '9') return false;
+    errno = 0;
+    char* end = nullptr;
+    const long long val = std::strtoll(v, &end, 10);
+    if (errno == ERANGE || end == v || *end != '\0' || val < 0) return false;
+    out = static_cast<int64_t>(val);
+    return true;
+}
 
 /// Parse `id:bias,id:bias,...` into `out`. Empty string succeeds with empty `out`.
 /// Rejects malformed syntax, negative/overflow IDs, or non-finite biases.
@@ -210,6 +224,16 @@ inline bool parse_logit_bias(const char* s, std::vector<std::pair<int32_t, float
 // llama.cpp's sampler chain in its default order: logit_bias, penalties, top-k, top-p, min-p, temperature, then the draw.
 class Sampler {
 public:
+    /// Half-open `[begin, end)` range in `history` eligible for repetition/frequency/presence penalties.
+    /// Prompt tokens `[0, min(hist_len, s.penalty_from))` are never penalized.
+    static std::pair<size_t, size_t> penalty_window_range(const Sampling& s, size_t hist_len) noexcept {
+        const size_t base = std::min(hist_len, s.penalty_from);
+        const size_t avail = hist_len - base;
+        if (s.penalty_last_n == 0 || avail == 0) return {hist_len, hist_len};
+        const size_t n = s.penalty_last_n < 0 ? avail : std::min(avail, static_cast<size_t>(s.penalty_last_n));
+        return {hist_len - n, hist_len};
+    }
+
     /// pick() is most_likely() of the logits as they are: no temperature, no penalty, and no logit_bias.
     static bool greedy(const Sampling& s) { return s.temperature <= 0.f && !penalizes(s) && s.logit_bias.empty(); }
 
@@ -1397,10 +1421,9 @@ private:
         }
 
         if (pen) {
-            const size_t n =
-                s.penalty_last_n < 0 ? history.size() : std::min(history.size(), (size_t) s.penalty_last_n);
+            const auto [pen_beg, pen_end] = penalty_window_range(s, history.size());
             int counts[TopKRow::kCap] = {};
-            for (size_t i = history.size() - n; i < history.size(); ++i) {
+            for (size_t i = pen_beg; i < pen_end; ++i) {
                 const int32_t id = history[i];
                 if (id >= 0 && id < n_vocab && topk_stamp_[(size_t) id] == gen) {
                     ++counts[topk_slot_[(size_t) id]];
@@ -1472,16 +1495,14 @@ private:
 
     // on pen_, the logits' copy
     void penalize(const Sampling& s, const std::vector<int32_t>& history) {
-        const size_t n = s.penalty_last_n < 0 ? history.size() : std::min(history.size(), (size_t) s.penalty_last_n);
-        if (n == 0u) return;
+        const auto [start, end] = penalty_window_range(s, history.size());
+        if (start >= end) return;
         const size_t v_sz = pen_.size();
         if (v_sz == 0u) return;
         const uint32_t gen = next_vocab_stamp(v_sz);
         uint32_t* stamp = topk_stamp_.data();
         float* pen_data = pen_.data();
         const int32_t* hist = history.data();
-        const size_t start = history.size() - n;
-        const size_t end = history.size();
         const bool do_repeat = (s.penalty_repeat > 0.f && s.penalty_repeat != 1.f);
         const float rep = s.penalty_repeat;
         const float freq = s.penalty_freq;

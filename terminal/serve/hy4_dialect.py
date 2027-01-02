@@ -32,6 +32,10 @@ _TAGS = {
     "value": (VAL_END,),
     "args": (KEY, CALL_END),
 }
+_TEXT_TAGS_NO_THINK_END = (THINK, CALLS, CALLS_END, CALL)
+_TEXT_NO_THINK_END_RE = re.compile("|".join(re.escape(t) for t in _TEXT_TAGS_NO_THINK_END))
+_TEXT_NO_THINK_END_PREFIXES = frozenset(t[:k] for t in _TEXT_TAGS_NO_THINK_END for k in range(1, len(t)))
+_TEXT_NO_THINK_END_MAX_LEN = max(len(t) for t in _TEXT_TAGS_NO_THINK_END)
 _MAX_TAG = max(len(t) for ts in _TAGS.values() for t in ts)
 _TAG_MARKER = HYTK + ">"
 _TAG_RE = {s: re.compile("|".join(re.escape(t) for t in ts)) for s, ts in _TAGS.items()}
@@ -81,7 +85,7 @@ class Hy4Dialect:
         return -1, None, -1
 
     # ------------------------------------------------------------------ the stream
-    def feed(self, text: str = "", final: bool = False) -> str:
+    def feed(self, text: str = "", final: bool = False, *, translate_think_end: bool = True) -> str:
         if not final and not self.buf and "<" not in text:
             if not text:
                 return ""
@@ -107,13 +111,15 @@ class Hy4Dialect:
                 if s == "name" or s == "key":
                     self.acc += buf
                 return self._finish()
-            start = n - _TAG_MAX_LEN[s] + 1
+            no_think_end = (s == "text" and not translate_think_end)
+            max_len = _TEXT_NO_THINK_END_MAX_LEN if no_think_end else _TAG_MAX_LEN[s]
+            start = n - max_len + 1
             if start < 0:
                 start = 0
             j = buf.find("<", start)
             hold = -1
             if j >= 0:
-                prefixes = _TAG_PREFIXES[s]
+                prefixes = _TEXT_NO_THINK_END_PREFIXES if no_think_end else _TAG_PREFIXES[s]
                 while j >= 0:
                     if buf[j:] in prefixes:
                         hold = j
@@ -140,6 +146,7 @@ class Hy4Dialect:
         pos = 0
         while True:
             s = self.state
+            no_think_end = (s == "text" and not translate_think_end)
             single = _TAG_SINGLE.get(s)
             if single is not None:
                 i = buf.find(single, pos)
@@ -150,7 +157,7 @@ class Hy4Dialect:
                     tag = None
                     end_tag = -1
             else:
-                m = _TAG_RE[s].search(buf, pos)
+                m = (_TEXT_NO_THINK_END_RE if no_think_end else _TAG_RE[s]).search(buf, pos)
                 if m is not None:
                     i = m.start()
                     tag = m.group(0)
@@ -162,13 +169,14 @@ class Hy4Dialect:
                 if final:
                     end = n
                 else:
-                    start = n - _TAG_MAX_LEN[s] + 1
+                    max_len = _TEXT_NO_THINK_END_MAX_LEN if no_think_end else _TAG_MAX_LEN[s]
+                    start = n - max_len + 1
                     if start < pos:
                         start = pos
                     j = buf.find("<", start)
                     end = n
                     if j >= 0:
-                        prefixes = _TAG_PREFIXES[s]
+                        prefixes = _TEXT_NO_THINK_END_PREFIXES if no_think_end else _TAG_PREFIXES[s]
                         while j >= 0:
                             if buf[j:] in prefixes:
                                 end = j

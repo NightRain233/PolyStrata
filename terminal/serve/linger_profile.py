@@ -31,6 +31,7 @@ for _p in (str(_TERMINAL_ROOT), str(_TERMINAL_ROOT / "tools")):
         sys.path.insert(0, _p)
 
 from serve import models as _models  # noqa: E402
+from serve.server_parts import precision_guard as _precision_guard  # noqa: E402
 from strata_control import (  # noqa: E402
     cgroup_memory as _cgroup_memory,
     gpu_fit as _gpu_fit,
@@ -327,6 +328,10 @@ def _fallback_model_info(
             supported_kv.extend(["q4_0", "k8v4", "nvfp4"])
 
     kv_f16 = attention_layers * kv_heads * (head_dim + v_head_dim) * 2 if attention_layers and kv_heads and head_dim else None
+    quant_str = _models._quant(primary_path.name, {})
+    eff_bpw = _precision_guard.estimate_effective_bpw(quant_name=quant_str, path=primary_path, shards=shards)
+    q_class = _precision_guard.quant_class(quant_name=quant_str, path=primary_path, shards=shards)
+    q_tier = _precision_guard.quality_tier_for_quant(quant_name=quant_str, path=primary_path, shards=shards)
     return {
         "path": str(primary_path),
         "ple_gguf": str(Path(ple_gguf).expanduser()) if ple_gguf else None,
@@ -368,7 +373,11 @@ def _fallback_model_info(
         "mmproj_bytes": mmproj_bytes,
         "aux_bytes": aux_bytes,
         "total_file_bytes": file_size,
-        "quantization": _models._quant(primary_path.name, {}),
+        "quantization": quant_str,
+        "tensor_types": {},
+        "effective_bpw": eff_bpw,
+        "quant_class": q_class,
+        "quality_tier": q_tier,
         "split_count": 1,
         "split_complete": True,
         "missing_shards": [],
@@ -614,6 +623,9 @@ def inspect_model_gguf(
     expert_bytes = 0
     dense_non_ple_bytes = 0
     merged_types: dict[str, int] = {}
+    expert_type_bytes: dict[str, int] = {}
+    weight_type_bytes: dict[str, int] = {}
+    non_ple_type_bytes: dict[str, int] = {}
     all_names: set[str] = set()
     has_estimated_tensor_bytes = False
 
@@ -631,8 +643,17 @@ def inspect_model_gguf(
                 ple_bytes += nbytes
             elif EXPERT_TENSOR_RE.search(tensor.name):
                 expert_bytes += nbytes
+                if nbytes > 0:
+                    expert_type_bytes[tensor.type_name] = expert_type_bytes.get(tensor.type_name, 0) + nbytes
+                    non_ple_type_bytes[tensor.type_name] = non_ple_type_bytes.get(tensor.type_name, 0) + nbytes
             else:
                 dense_non_ple_bytes += nbytes
+                if nbytes > 0:
+                    non_ple_type_bytes[tensor.type_name] = non_ple_type_bytes.get(tensor.type_name, 0) + nbytes
+                    dims = getattr(tensor, "shape", None) or getattr(tensor, "dims", ()) or ()
+                    tlow = tensor.name.lower()
+                    if len(dims) >= 2 and "norm" not in tlow and not tlow.endswith(".bias"):
+                        weight_type_bytes[tensor.type_name] = weight_type_bytes.get(tensor.type_name, 0) + nbytes
 
     sorted_types = dict(sorted(merged_types.items(), key=lambda kv: -kv[1]))
     total_file_bytes = sum(int(p.stat().st_size) for p in existing_paths)
@@ -813,6 +834,31 @@ def inspect_model_gguf(
 
     default_kv_format = "q8_0" if (arch == "qwen35moe" and q8_kv_supported) else "fp16"
 
+    tensor_types_for_bpw = (
+        expert_type_bytes
+        if (is_moe and expert_type_bytes)
+        else (weight_type_bytes if weight_type_bytes else non_ple_type_bytes)
+    )
+    quant_str = _models._quant(primary_path.name, sorted_types)
+    eff_bpw = _precision_guard.estimate_effective_bpw(
+        tensor_types=tensor_types_for_bpw,
+        quant_name=quant_str,
+        path=primary_path,
+        shards=existing_paths,
+    )
+    q_class = _precision_guard.quant_class(
+        tensor_types=tensor_types_for_bpw,
+        quant_name=quant_str,
+        path=primary_path,
+        shards=existing_paths,
+    )
+    q_tier = _precision_guard.quality_tier_for_quant(
+        tensor_types=tensor_types_for_bpw,
+        quant_name=quant_str,
+        path=primary_path,
+        shards=existing_paths,
+    )
+
     return {
         "path": str(primary_path),
         "ple_gguf": ple_resolved_arg,
@@ -854,7 +900,11 @@ def inspect_model_gguf(
         "mmproj_bytes": mmproj_bytes,
         "aux_bytes": aux_bytes,
         "total_file_bytes": total_file_bytes,
-        "quantization": _models._quant(primary_path.name, sorted_types),
+        "quantization": quant_str,
+        "tensor_types": tensor_types_for_bpw,
+        "effective_bpw": eff_bpw,
+        "quant_class": q_class,
+        "quality_tier": q_tier,
         "split_count": split_count,
         "split_complete": split_complete,
         "missing_shards": missing_shards,
@@ -1077,8 +1127,26 @@ def probe_host_resources(
     commit_limit_mib: int | None = None
     commit_available_mib: int | None = None
     perf_cores = 0
+    eff_cores = 0
+    physical_cores: int | None = None
+    logical_cores: int | None = None
+    is_hybrid: bool | None = None
     eff_backend = eff_req_backend or "cpu"
     topology = "cpu_only"
+
+    if not synthetic_mode:
+        try:
+            cpu_meta = _tune_machine.cpu() or {}
+            phys_raw = cpu_meta.get("physical")
+            log_raw = cpu_meta.get("logical")
+            if _is_int(phys_raw) and int(phys_raw) > 0:
+                physical_cores = int(phys_raw)
+            if _is_int(log_raw) and int(log_raw) > 0:
+                logical_cores = int(log_raw)
+            if cpu_meta.get("hybrid") is not None:
+                is_hybrid = bool(cpu_meta.get("hybrid"))
+        except Exception:
+            pass
 
     if plat == "darwin":
         if not synthetic_mode and _sysinfo.system().lower() == "darwin":
@@ -1275,6 +1343,10 @@ def probe_host_resources(
         "external_ram_reserve_mib": ext_ram,
         "external_vram_reserve_mib": ext_vram,
         "perf_cores": int(perf_cores),
+        "eff_cores": int(eff_cores),
+        "physical_cores": physical_cores,
+        "logical_cores": logical_cores,
+        "is_hybrid": is_hybrid,
         "autotune_disabled": bool(autotune_disabled),
     }
 
@@ -1368,6 +1440,25 @@ def _normalize_model_input(model_info: Mapping[str, Any]) -> dict[str, Any]:
     else:
         norm_reason = f"unsupported model architecture '{raw_arch or arch}'"
 
+    raw_tt = model_info.get("tensor_types")
+    norm_tt = dict(raw_tt) if isinstance(raw_tt, Mapping) else {}
+    norm_shards_found = list(model_info.get("shards_found") or [])
+    norm_quant = model_info.get("quantization")
+    norm_meta_probe = {
+        "tensor_types": norm_tt,
+        "quantization": norm_quant,
+        "quant_name": model_info.get("quant_name"),
+        "model": model_info.get("model"),
+        "path": model_info.get("path"),
+        "display_name": str(model_info.get("display_name") or arch),
+        "shards_found": norm_shards_found,
+        "family": model_info.get("family"),
+        "effective_bpw": model_info.get("effective_bpw"),
+    }
+    norm_eff_bpw = _precision_guard.estimate_effective_bpw(norm_meta_probe)
+    norm_q_class = _precision_guard.quant_class(norm_meta_probe)
+    norm_q_tier = _precision_guard.quality_tier_for_quant(norm_meta_probe)
+
     return {
         "path": model_info.get("path"),
         "ple_gguf": model_info.get("ple_gguf"),
@@ -1408,11 +1499,15 @@ def _normalize_model_input(model_info: Mapping[str, Any]) -> dict[str, Any]:
         "mmproj_bytes": mmproj_bytes,
         "aux_bytes": aux_bytes,
         "total_file_bytes": int(round(_req_nonneg_num(model_info.get("total_file_bytes", 0), "total_file_bytes"))),
-        "quantization": model_info.get("quantization"),
+        "quantization": norm_quant,
+        "tensor_types": norm_tt,
+        "effective_bpw": norm_eff_bpw,
+        "quant_class": norm_q_class,
+        "quality_tier": norm_q_tier,
         "split_count": _req_nonneg_int(model_info.get("split_count") or 1, "split_count"),
         "split_complete": split_complete,
         "missing_shards": missing_shards,
-        "shards_found": list(model_info.get("shards_found") or []),
+        "shards_found": norm_shards_found,
         "nvfp4_kv_supported": bool(nvfp4_ok),
         "q8_kv_supported": bool(q8_ok),
         "q4_kv_supported": bool(q4_ok),
@@ -1461,6 +1556,13 @@ def _normalize_host_input(host_info: Mapping[str, Any]) -> dict[str, Any]:
     gpu_name = str(host_info.get("gpu_name") or "")
     gpu_cores = _req_nonneg_int(host_info.get("gpu_cores", host_info.get("sm_count", 0)) or 0, "gpu_cores")
     perf_cores = _req_nonneg_int(host_info.get("perf_cores", 0) or 0, "perf_cores")
+    eff_cores = _req_nonneg_int(host_info.get("eff_cores", 0) or 0, "eff_cores")
+    physical_cores = _opt_nonneg_int(host_info.get("physical_cores"), "physical_cores")
+    logical_cores = _opt_nonneg_int(host_info.get("logical_cores"), "logical_cores")
+    raw_hybrid = host_info.get("is_hybrid")
+    if raw_hybrid is not None and not isinstance(raw_hybrid, bool):
+        raise ValueError(f"is_hybrid must be bool or None, got {raw_hybrid!r}")
+    is_hybrid: bool | None = raw_hybrid
 
     if "sm_major" in host_info and host_info["sm_major"] is not None:
         sm_major = _req_nonneg_int(host_info["sm_major"], "sm_major")
@@ -1535,6 +1637,10 @@ def _normalize_host_input(host_info: Mapping[str, Any]) -> dict[str, Any]:
         "external_ram_reserve_mib": int(round(ext_ram)),
         "external_vram_reserve_mib": int(round(ext_vram)),
         "perf_cores": perf_cores,
+        "eff_cores": eff_cores,
+        "physical_cores": physical_cores,
+        "logical_cores": logical_cores,
+        "is_hybrid": is_hybrid,
         "autotune_disabled": bool(host_info.get("autotune_disabled", False)),
     }
 
@@ -1564,22 +1670,35 @@ def _kv_row_bytes(kv_fmt: str, kv_heads: int, head_dim: int, v_head_dim: int) ->
     return kv_heads * (head_dim + v_head_dim) * 2
 
 
-def _best_kv(model: Mapping[str, Any], backend: str, sm: tuple[int, int], prefer: str) -> str:
-    # M4: On CUDA, auto-selecting nvfp4 strictly requires known SM >= 8.0 (never sm == (0, 0)).
-    nvfp4_ok = (
-        bool(model["nvfp4_kv_supported"])
-        and (backend == "metal" or (backend == "cuda" and sm >= (8, 0)))
+def _best_kv_decision(
+    model: Mapping[str, Any],
+    backend: str,
+    sm: tuple[int, int],
+    prefer: str,
+    *,
+    matched_whitelist: bool = True,
+) -> dict[str, Any]:
+    """Delegate auto KV format selection to the shared precision_guard kernel (Invariant B1)."""
+    return _precision_guard.resolve_auto_kv(
+        model,
+        backend=backend,
+        sm=sm,
+        prefer_kv=prefer,
+        matched_whitelist=matched_whitelist,
+        nvfp4_kv_supported=bool(model["nvfp4_kv_supported"]),
+        q8_kv_supported=bool(model["q8_kv_supported"]),
     )
-    q8_ok = bool(model["q8_kv_supported"])
-    if prefer == "nvfp4":
-        if nvfp4_ok:
-            return "nvfp4"
-        if q8_ok:
-            return "q8_0"
-        return "fp16"
-    if prefer == "q8_0":
-        return "q8_0" if q8_ok else "fp16"
-    return "fp16"
+
+
+def _best_kv(
+    model: Mapping[str, Any],
+    backend: str,
+    sm: tuple[int, int],
+    prefer: str,
+    *,
+    matched_whitelist: bool = True,
+) -> str:
+    return str(_best_kv_decision(model, backend, sm, prefer, matched_whitelist=matched_whitelist)["kv"])
 
 
 def _validate_explicit_kv(kv_ovr: str, model: Mapping[str, Any], backend: str, sm: tuple[int, int]) -> None:
@@ -1654,6 +1773,7 @@ def _tier_spec(
     dflash2_concurrent: bool = False,
     lossless: bool = True,
     effective_linger_mode: str = "linger-batch2",
+    kv_guard_reason: str | None = None,
 ) -> dict[str, Any]:
     return {
         "tier_id": tier_id,
@@ -1680,6 +1800,7 @@ def _tier_spec(
         "dflash2_concurrent": dflash2_concurrent,
         "lossless": lossless,
         "effective_linger_mode": effective_linger_mode,
+        "kv_guard_reason": kv_guard_reason,
     }
 
 
@@ -1706,86 +1827,121 @@ def _select_hardware_tier(
     autotune_off = bool(host["autotune_disabled"])
     is_qwen4 = (model["arch"] == "qwen4exp")
     ple_ok = bool(model["ple_direct_supported"])
-    q4_snap = "fp16" if is_qwen4 else None
     ple_direct = "direct" if ple_ok else None
     ple_mmap = "mmap" if ple_ok else None
 
+    def _pick_kv(eff_sm: tuple[int, int], prefer: str, *, whitelist: bool = True) -> tuple[str, str | None]:
+        dec = _best_kv_decision(model, backend, eff_sm, prefer, matched_whitelist=whitelist)
+        return str(dec["kv"]), dec.get("reason")
+
+    def _auto_snap(eff_sm: tuple[int, int] | None = None, *, want_compact: bool = True, resident: bool | None = None) -> str | None:
+        return _precision_guard.resolve_auto_snap_dtype(
+            arch=model["arch"],
+            backend=backend,
+            sm=sm if eff_sm is None else eff_sm,
+            ram_gib=ram_gib,
+            vram_gib=vram_gib,
+            all_weights_resident=all_weights_resident if resident is None else resident,
+            want_compact=want_compact,
+        )["snap_dtype"]
+
+    auto_draft_vocab = bool(
+        _precision_guard.resolve_auto_draft_vocab(
+            arch=model["arch"],
+            topology=topology,
+            vram_gib=vram_gib,
+            ram_gib=ram_gib,
+            all_weights_resident=all_weights_resident,
+            draft_enabled=bool(model["has_mtp"] or (not model["header_parsed"] and is_qwen4)),
+        )["enabled"]
+    )
+
     # ---- Apple Silicon Metal (5 verified whitelist tiers + 4 conservative fallbacks) ----
     if backend == "metal" and topology == "apple_uma":
+        wl_id = _precision_guard.match_apple_silicon_whitelist_tier(gen, tier, ram_gib, cores)
         # 1. apple9-m4-16g (base M4 only; excludes M4 Pro 16-core)
-        if gen == 4 and tier == "base" and 12.0 < ram_gib <= 18.5 and (cores == 0 or 8 <= cores <= 10):
+        if wl_id == "apple9-m4-16g":
+            kv_pick, kv_reason = _pick_kv(sm, "nvfp4", whitelist=True)
             return _tier_spec(
                 "apple9-m4-16g", tier_label="<=18GB", matched_whitelist=True,
-                ctx=24576, kv=_best_kv(model, backend, sm, "nvfp4"), snap_dtype=q4_snap,
+                ctx=24576, kv=kv_pick, kv_guard_reason=kv_reason, snap_dtype=_auto_snap(),
                 ple_mode=ple_direct, prompt_batch=256, conv=512, sp=512,
-                min_free=_default_min_free_mib(ram_mib), swap_adaptive=True, draft_vocab=is_qwen4,
+                min_free=_default_min_free_mib(ram_mib), swap_adaptive=True, draft_vocab=auto_draft_vocab,
                 conv_disk_mib=512, park_checkpoints=2, effective_linger_mode="linger-compact-batch2",
             )
         # 2. apple10-m5-16g
-        if gen == 5 and tier == "base" and 12.0 < ram_gib <= 18.5 and (cores == 0 or 8 <= cores <= 10):
+        if wl_id == "apple10-m5-16g":
+            kv_pick, kv_reason = _pick_kv(sm, "nvfp4", whitelist=True)
             return _tier_spec(
                 "apple10-m5-16g", tier_label="<=18GB", matched_whitelist=True,
-                ctx=24576, kv=_best_kv(model, backend, sm, "nvfp4"), snap_dtype=q4_snap,
+                ctx=24576, kv=kv_pick, kv_guard_reason=kv_reason, snap_dtype=_auto_snap(),
                 ple_mode=ple_direct, prompt_batch=256 if autotune_off else 512, conv=512, sp=512,
-                min_free=_default_min_free_mib(ram_mib), swap_adaptive=True, draft_vocab=is_qwen4,
+                min_free=_default_min_free_mib(ram_mib), swap_adaptive=True, draft_vocab=auto_draft_vocab,
                 conv_disk_mib=512, park_checkpoints=2, effective_linger_mode="linger-compact-batch2",
             )
         # 3. apple9-m3-24g (base M3 only; excludes M3 Pro 24G)
-        if gen == 3 and tier == "base" and 18.5 < ram_gib <= 25.0 and (cores == 0 or 8 <= cores <= 10):
+        if wl_id == "apple9-m3-24g":
+            kv_pick, kv_reason = _pick_kv(sm, "nvfp4", whitelist=True)
             return _tier_spec(
                 "apple9-m3-24g", tier_label="24-36GB", matched_whitelist=True,
-                ctx=32768, kv=_best_kv(model, backend, sm, "nvfp4"), snap_dtype=q4_snap,
+                ctx=32768, kv=kv_pick, kv_guard_reason=kv_reason, snap_dtype=_auto_snap(),
                 ple_mode=ple_direct, prompt_batch=256, conv=1024, sp=512,
-                min_free=_default_min_free_mib(ram_mib), swap_adaptive=True, draft_vocab=is_qwen4,
+                min_free=_default_min_free_mib(ram_mib), swap_adaptive=True, draft_vocab=auto_draft_vocab,
                 conv_disk_mib=512, park_checkpoints=2, effective_linger_mode="linger-batch2",
             )
         # 4. apple10-pro-64g
-        if gen == 5 and (tier == "pro" or (tier == "" and 16 <= cores <= 24)) and 60.0 <= ram_gib < 96.0:
+        if wl_id == "apple10-pro-64g":
+            kv_pick, kv_reason = _pick_kv(sm, "q8_0", whitelist=True)
             return _tier_spec(
                 "apple10-pro-64g", tier_label="48-95GB", matched_whitelist=True,
-                ctx=65536, parallel=4, kv=_best_kv(model, backend, sm, "q8_0"),
+                ctx=65536, parallel=4, kv=kv_pick, kv_guard_reason=kv_reason,
                 ple_mode=ple_mmap, conv=2048, sp=2048, dflash2_concurrent=True,
                 effective_linger_mode="linger-lossless-batch4",
             )
         # 5. apple10-ultra-96g+ (excludes M5 Max 128G 48-core)
-        if gen == 5 and (tier == "ultra" or (tier == "" and cores >= 60)) and ram_gib >= 96.0:
+        if wl_id == "apple10-ultra-96g+":
+            kv_pick, kv_reason = _pick_kv(sm, "q8_0", whitelist=True)
             return _tier_spec(
                 "apple10-ultra-96g+", tier_label=">=96GB", matched_whitelist=True,
-                ctx=131072, parallel=8, decode_quantum=16, kv=_best_kv(model, backend, sm, "q8_0"),
+                ctx=131072, parallel=8, decode_quantum=16, kv=kv_pick, kv_guard_reason=kv_reason,
                 ple_mode=ple_mmap, conv=8192, sp=8192, dflash2_concurrent=True,
                 effective_linger_mode="linger-flagship-batch8",
             )
 
-        # Unmeasured Apple Silicon fallbacks (zero extrapolation)
+        # Unmeasured Apple Silicon fallbacks (zero extrapolation: NEVER auto-enable --kv nvfp4)
         if ram_gib <= 18.5:
+            kv_pick, kv_reason = _pick_kv(sm, "nvfp4", whitelist=False)
             return _tier_spec(
                 "apple-uma-fallback-le18g", tier_label="<=18GB",
-                ctx=24576, kv=_best_kv(model, backend, sm, "nvfp4"), snap_dtype=q4_snap,
+                ctx=24576, kv=kv_pick, kv_guard_reason=kv_reason, snap_dtype=_auto_snap(),
                 ple_mode=ple_direct, prompt_batch=512 if (not autotune_off and gen >= 5) else 256,
                 conv=512, sp=512, min_free=_default_min_free_mib(ram_mib) if ram_mib > 0 else 1024,
-                swap_adaptive=True, draft_vocab=is_qwen4, conv_disk_mib=512, park_checkpoints=2,
+                swap_adaptive=True, draft_vocab=auto_draft_vocab, conv_disk_mib=512, park_checkpoints=2,
                 effective_linger_mode="linger-compact-batch2",
             )
         if ram_gib < 48.0:
             pb_mid = (512 if (not autotune_off and gen >= 5) else 256) if ram_gib < 32.0 else None
+            kv_pick, kv_reason = _pick_kv(sm, "nvfp4", whitelist=False)
             return _tier_spec(
                 "apple-uma-fallback-19to47g", tier_label="24-36GB",
-                ctx=32768, kv=_best_kv(model, backend, sm, "nvfp4"), snap_dtype=q4_snap,
+                ctx=32768, kv=kv_pick, kv_guard_reason=kv_reason, snap_dtype=_auto_snap(),
                 ple_mode=(ple_direct if ram_gib < 32.0 else ple_mmap), prompt_batch=pb_mid,
                 conv=1024, sp=512, min_free=_default_min_free_mib(ram_mib),
-                swap_adaptive=(ram_gib <= 24.0), draft_vocab=(ram_gib <= 24.0 and is_qwen4),
+                swap_adaptive=(ram_gib <= 24.0), draft_vocab=auto_draft_vocab,
                 conv_disk_mib=512 if ram_gib <= 24.0 else 0, park_checkpoints=2 if ram_gib <= 24.0 else 0,
                 effective_linger_mode="linger-batch2",
             )
         if ram_gib < 96.0:
+            kv_pick, kv_reason = _pick_kv(sm, "q8_0", whitelist=False)
             return _tier_spec(
                 "apple-uma-fallback-48to95g", tier_label="48-95GB",
-                ctx=32768, kv=_best_kv(model, backend, sm, "q8_0"),
+                ctx=32768, kv=kv_pick, kv_guard_reason=kv_reason,
                 ple_mode=ple_mmap, conv=2048, sp=1024, effective_linger_mode="linger-lossless-batch2",
             )
+        kv_pick, kv_reason = _pick_kv(sm, "q8_0", whitelist=False)
         return _tier_spec(
             "apple-uma-fallback-ge96g", tier_label=">=96GB",
-            ctx=65536, parallel=4, kv=_best_kv(model, backend, sm, "q8_0"),
+            ctx=65536, parallel=4, kv=kv_pick, kv_guard_reason=kv_reason,
             ple_mode=ple_mmap, conv=4096, sp=4096, effective_linger_mode="linger-lossless-batch4",
         )
 
@@ -1798,10 +1954,12 @@ def _select_hardware_tier(
             and 7.0 <= vram_gib <= 10.0
             and ram_gib >= 28.0
         ):
+            kv_pick, kv_reason = _pick_kv((12, 0), "nvfp4", whitelist=True)
             return _tier_spec(
                 "sm120-8g-wddm-32g", matched_whitelist=True,
-                ctx=32768, kv=_best_kv(model, backend, (12, 0), "nvfp4"),
-                kv_block_cache=is_qwen4, snap_dtype=q4_snap, ple_mode=ple_direct, conv=1024, sp=512,
+                ctx=32768, kv=kv_pick, kv_guard_reason=kv_reason,
+                kv_block_cache=is_qwen4, snap_dtype=_auto_snap((12, 0)), ple_mode=ple_direct,
+                conv=1024, sp=512, draft_vocab=auto_draft_vocab,
             )
         # 7. sm89-16g-wddm-32g
         if (
@@ -1810,11 +1968,13 @@ def _select_hardware_tier(
             and 14.0 <= vram_gib <= 18.0
             and ram_gib >= 28.0
         ):
+            kv_pick, kv_reason = _pick_kv((8, 9), "nvfp4", whitelist=True)
             return _tier_spec(
                 "sm89-16g-wddm-32g", matched_whitelist=True,
-                ctx=32768, kv=_best_kv(model, backend, (8, 9), "nvfp4"),
+                ctx=32768, kv=kv_pick, kv_guard_reason=kv_reason,
                 kv_block_cache=bool(is_qwen4 and not all_weights_resident),
-                snap_dtype=q4_snap, ple_mode=ple_direct, conv=1024, sp=1024,
+                snap_dtype=_auto_snap((8, 9)), ple_mode=ple_direct, conv=1024, sp=1024,
+                draft_vocab=auto_draft_vocab,
             )
         # 8. sm89-24g-linux-resident / sm89-24g-linux-partial (positive whitelist: >=100 SM or explicit RTX 4090/4090D)
         if (
@@ -1825,17 +1985,18 @@ def _select_hardware_tier(
             and (cores >= 100 or (cores == 0 and bool(_RTX_4090_RE.search(gpu_low))))
         ):
             ple_24g = ple_direct if ram_gib < 48.0 else ple_mmap
+            kv_pick, kv_reason = _pick_kv((8, 9), "nvfp4", whitelist=True)
             if all_weights_resident:
                 return _tier_spec(
                     "sm89-24g-linux-resident", matched_whitelist=True,
-                    ctx=65536, parallel=4, kv=_best_kv(model, backend, (8, 9), "nvfp4"),
+                    ctx=65536, parallel=4, kv=kv_pick, kv_guard_reason=kv_reason,
                     ple_mode=ple_24g, conv=2048, sp=1024, dflash2_concurrent=True,
                     effective_linger_mode="linger-lossless-batch4",
                 )
             return _tier_spec(
                 "sm89-24g-linux-partial", matched_whitelist=True,
-                ctx=65536, kv=_best_kv(model, backend, (8, 9), "nvfp4"),
-                kv_block_cache=is_qwen4, snap_dtype=q4_snap, ple_mode=ple_24g, conv=2048, sp=1024,
+                ctx=65536, kv=kv_pick, kv_guard_reason=kv_reason,
+                kv_block_cache=is_qwen4, snap_dtype=_auto_snap((8, 9)), ple_mode=ple_24g, conv=2048, sp=1024,
             )
         # 9. sm120-96g-linux
         if (
@@ -1844,9 +2005,10 @@ def _select_hardware_tier(
             and (sm == (12, 0) or (sm == (0, 0) and ("pro 6000" in gpu_low or "blackwell" in gpu_low)))
             and vram_gib >= 80.0
         ):
+            kv_pick, kv_reason = _pick_kv((12, 0), "q8_0", whitelist=True)
             return _tier_spec(
                 "sm120-96g-linux", matched_whitelist=True,
-                ctx=131072, parallel=8, decode_quantum=16, kv=_best_kv(model, backend, (12, 0), "q8_0"),
+                ctx=131072, parallel=8, decode_quantum=16, kv=kv_pick, kv_guard_reason=kv_reason,
                 ple_mode=ple_mmap, conv=8192, sp=8192, dflash2_concurrent=True,
                 effective_linger_mode="linger-flagship-batch8",
             )
@@ -1861,14 +2023,15 @@ def _select_hardware_tier(
             and vram_gib >= 100.0
             and ram_gib >= 100.0
         ):
+            kv_pick, kv_reason = _pick_kv((12, 1), "q8_0", whitelist=True)
             return _tier_spec(
                 "sm121-gb10-128g-uma", matched_whitelist=True,
-                ctx=131072, parallel=8, decode_quantum=16, kv=_best_kv(model, backend, (12, 1), "q8_0"),
+                ctx=131072, parallel=8, decode_quantum=16, kv=kv_pick, kv_guard_reason=kv_reason,
                 ple_mode=ple_mmap, conv=8192, sp=8192, dflash2_concurrent=True,
                 effective_linger_mode="linger-flagship-batch8",
             )
 
-        # Unmeasured CUDA UMA fallback (e.g. smaller or Windows-hosted CUDA UMA SKU)
+        # Unmeasured CUDA UMA fallback (zero extrapolation: NEVER auto-enable --kv nvfp4)
         if topology == "cuda_uma":
             pool_gib = max(vram_gib, ram_gib)
             if pool_gib < 64.0:
@@ -1877,36 +2040,34 @@ def _select_hardware_tier(
                 band, ctx, par, conv, sp = "64to99g", 65536, 4, 4096, 2048
             else:
                 band, ctx, par, conv, sp = "ge100g", 65536, 4, 4096, 2048
+            kv_pick, kv_reason = _pick_kv(sm, "q8_0", whitelist=False)
             return _tier_spec(
                 f"cuda-uma-fallback-{band}", ctx=ctx, parallel=par,
-                kv=_best_kv(model, backend, sm, "q8_0"), ple_mode=ple_mmap, conv=conv, sp=sp,
+                kv=kv_pick, kv_guard_reason=kv_reason, ple_mode=ple_mmap, conv=conv, sp=sp,
                 effective_linger_mode="linger-lossless-batch4" if par >= 4 else "linger-batch2",
             )
 
-        # Unmeasured CUDA discrete fallback
-        prefer_nvfp4 = "nvfp4" if (sm >= (8, 0) and not all_weights_resident) else "q8_0"
+        # Unmeasured CUDA discrete fallback (zero extrapolation: ALWAYS q8_0, NEVER auto --kv nvfp4)
         if vram_gib < 10.0:
             band, ctx, par, conv, sp = "le10g", 16384, 2, 512, 512
-            kv_pref = "nvfp4" if sm >= (8, 0) else "q8_0"
-            bc, snap, ple_m = is_qwen4, q4_snap, ple_direct
+            bc, snap, ple_m = is_qwen4, _auto_snap(sm), ple_direct
         elif vram_gib < 20.0:
             band, ctx, par, conv, sp = "10to20g", 32768, 2, 1024, 512
-            kv_pref = "nvfp4" if sm >= (8, 0) else "q8_0"
             bc = bool(is_qwen4 and not all_weights_resident)
-            snap, ple_m = q4_snap, (ple_direct if ram_gib < 48.0 else ple_mmap)
+            snap, ple_m = _auto_snap(sm), (ple_direct if ram_gib < 48.0 else ple_mmap)
         elif vram_gib < 48.0:
             band, ctx, par, conv, sp = "20to48g", 32768, 2, 2048, 1024
-            kv_pref = prefer_nvfp4
             bc = bool(is_qwen4 and not all_weights_resident)
-            snap = q4_snap if not all_weights_resident else None
+            snap = _auto_snap(sm, want_compact=not all_weights_resident)
             ple_m = ple_direct if ram_gib < 48.0 else ple_mmap
         else:
             band, ctx, par, conv, sp = "ge48g", 65536, 4, 4096, 2048
-            kv_pref, bc, snap, ple_m = "q8_0", False, None, ple_mmap
+            bc, snap, ple_m = False, None, ple_mmap
+        kv_pick, kv_reason = _pick_kv(sm, "q8_0", whitelist=False)
         return _tier_spec(
             f"cuda-discrete-fallback-{band}", ctx=ctx, parallel=par,
-            kv=_best_kv(model, backend, sm, kv_pref), kv_block_cache=bc, snap_dtype=snap,
-            ple_mode=ple_m, conv=conv, sp=sp,
+            kv=kv_pick, kv_guard_reason=kv_reason, kv_block_cache=bc, snap_dtype=snap,
+            ple_mode=ple_m, conv=conv, sp=sp, draft_vocab=auto_draft_vocab,
             effective_linger_mode="linger-lossless-batch4" if par >= 4 else "linger-batch2",
         )
 
@@ -1918,28 +2079,32 @@ def _select_hardware_tier(
             band, ctx, par, conv, sp = "16to48g", 32768, 2, 2048, 1024
         else:
             band, ctx, par, conv, sp = "ge48g", 65536, 4, 4096, 2048
+        kv_pick, kv_reason = _pick_kv((0, 0), "q8_0", whitelist=False)
         return _tier_spec(
             f"rocm-fallback-{band}", ctx=ctx, parallel=par,
-            kv=_best_kv(model, backend, (0, 0), "q8_0"),
+            kv=kv_pick, kv_guard_reason=kv_reason,
             kv_block_cache=bool(is_qwen4 and not all_weights_resident),
-            snap_dtype=q4_snap if not all_weights_resident else None,
+            snap_dtype=_auto_snap((0, 0), want_compact=not all_weights_resident),
             ple_mode=(ple_direct if ram_gib < 48.0 else ple_mmap), conv=conv, sp=sp,
+            draft_vocab=auto_draft_vocab,
             effective_linger_mode="linger-lossless-batch4" if par >= 4 else "linger-batch2",
         )
 
     # ---- SYCL conservative fallback (never --metal-* or --kv nvfp4) ----
     if backend == "sycl":
         band = "le16g" if vram_gib < 16.0 else "gt16g"
+        kv_pick, kv_reason = _pick_kv((0, 0), "q8_0", whitelist=False)
         return _tier_spec(
             f"sycl-fallback-{band}", ctx=16384 if vram_gib < 16.0 else 32768,
-            kv=_best_kv(model, backend, (0, 0), "q8_0"), snap_dtype=q4_snap,
-            ple_mode=ple_direct, conv=1024, sp=512,
+            kv=kv_pick, kv_guard_reason=kv_reason, snap_dtype=_auto_snap((0, 0)),
+            ple_mode=ple_direct, conv=1024, sp=512, draft_vocab=auto_draft_vocab,
         )
 
     # ---- CPU-only fallback ----
+    kv_pick, kv_reason = _pick_kv((0, 0), "q8_0", whitelist=False)
     return _tier_spec(
         "cpu-fallback", ctx=16384, parallel=0, max_active_decode=0,
-        kv=_best_kv(model, "cpu", (0, 0), "q8_0"), ple_mode=ple_direct,
+        kv=kv_pick, kv_guard_reason=kv_reason, ple_mode=ple_direct,
         conv=512, sp=512, min_free=_default_min_free_mib(ram_mib),
         radix_prefix=False, effective_linger_mode="linger",
     )
@@ -2703,6 +2868,7 @@ def plan_linger_profile(
     draft_vocab_ovr = ovr.get("draft_vocab")
     if draft_vocab_ovr is not None and not isinstance(draft_vocab_ovr, bool):
         raise ValueError(f"draft_vocab must be bool or None, got {draft_vocab_ovr!r}")
+    threads_ovr = _opt_pos_int(ovr.get("threads"), "threads")
 
     dflash2_path = str(ovr.get("dflash2") or "").strip() or None
     draft_vocab_file = str(ovr.get("draft_vocab_file") or "").strip() or None
@@ -2762,11 +2928,43 @@ def plan_linger_profile(
 
     reasons: list[str] = []
     warnings: list[str] = []
+    precision_guard_warnings: list[str] = []
     if matched_whitelist:
         reasons.append(f"matched hardware-verified whitelist tier '{tier_id}'")
     else:
         reasons.append(f"using conservative fallback tier '{tier_id}' (unmeasured hardware; zero extrapolation)")
         warnings.append(f"unmeasured hardware profile '{tier_id}': using conservative lossless defaults")
+    if tier_cfg.get("kv_guard_reason"):
+        reasons.append(str(tier_cfg["kv_guard_reason"]))
+
+    vram_gib = vram_total_mib / 1024.0
+
+    def _add_reason(msg: str | None) -> None:
+        if msg and msg not in reasons:
+            reasons.append(msg)
+
+    def _add_pg_warn(msg: str | None) -> None:
+        if msg:
+            if msg not in warnings:
+                warnings.append(msg)
+            if msg not in precision_guard_warnings:
+                precision_guard_warnings.append(msg)
+
+    def _plan_auto_kv(prefer: str) -> str:
+        dec = _best_kv_decision(model, backend, sm, prefer, matched_whitelist=matched_whitelist)
+        _add_reason(dec.get("reason"))
+        return str(dec["kv"])
+
+    def _plan_auto_snap(*, want_compact: bool = True, resident: bool | None = None) -> str | None:
+        return _precision_guard.resolve_auto_snap_dtype(
+            arch=model["arch"],
+            backend=backend,
+            sm=sm,
+            ram_gib=ram_gib,
+            vram_gib=vram_gib,
+            all_weights_resident=all_weights_resident if resident is None else resident,
+            want_compact=want_compact,
+        )["snap_dtype"]
 
     # Resolve mode-specific parameters from tier defaults + explicit overrides
     solo_requested = (batch_ovr is not None and batch_ovr <= 1)
@@ -2804,7 +3002,7 @@ def plan_linger_profile(
             # Solo short-context (<32K) on <48 GiB Apple Silicon prefers Q8_0 unless user forces nvfp4/basinkv
             eff_ctx_check = ctx_ovr if ctx_ovr is not None else ctx
             if backend == "metal" and ram_gib < 48.0 and eff_ctx_check < 32768 and kv_ovr is None and not force_basinkv:
-                kv_fmt = _best_kv(model, backend, sm, "q8_0")
+                kv_fmt = _plan_auto_kv("q8_0")
         elif batch_ovr is not None:
             parallel = batch_ovr
             max_active_decode = min(parallel, 2) if (backend == "metal" and ram_gib < 48.0) else parallel
@@ -2822,12 +3020,12 @@ def plan_linger_profile(
         conv_mib = 1024
         sp_mib = 1024 if (backend == "metal" and ram_gib >= 48.0) else 512
         if backend == "metal" and ram_gib >= 48.0:
-            kv_fmt = _best_kv(model, backend, sm, "q8_0")
+            kv_fmt = _plan_auto_kv("q8_0")
         else:
-            kv_fmt = _best_kv(model, backend, sm, "nvfp4" if backend in ("metal", "cuda") else "q8_0")
+            kv_fmt = _plan_auto_kv("nvfp4" if backend in ("metal", "cuda") else "q8_0")
         radix_prefix = True
         swap_adaptive = (backend == "metal" and ram_gib <= 24.0)
-        snap_dtype = "fp16" if (is_qwen4 and (backend != "metal" or ram_gib < 48.0)) else None
+        snap_dtype = _plan_auto_snap(want_compact=(backend != "metal" or ram_gib < 48.0))
     elif mode == "multi":
         effective_mode = "multi"
         ctx = 32768
@@ -2841,12 +3039,12 @@ def plan_linger_profile(
         conv_mib = 1024
         sp_mib = 512
         if backend == "metal" and ram_gib >= 48.0:
-            kv_fmt = _best_kv(model, backend, sm, "q8_0")
+            kv_fmt = _plan_auto_kv("q8_0")
         else:
-            kv_fmt = _best_kv(model, backend, sm, "nvfp4" if backend in ("metal", "cuda") else "q8_0")
+            kv_fmt = _plan_auto_kv("nvfp4" if backend in ("metal", "cuda") else "q8_0")
         radix_prefix = True
         swap_adaptive = False
-        snap_dtype = "fp16" if (is_qwen4 and (backend != "metal" or ram_gib < 48.0)) else None
+        snap_dtype = _plan_auto_snap(want_compact=(backend != "metal" or ram_gib < 48.0))
     else:
         # single | single-lossless
         effective_mode = mode
@@ -2858,15 +3056,15 @@ def plan_linger_profile(
         sp_mib = 512
         eff_ctx_check = ctx_ovr if ctx_ovr is not None else ctx
         if backend in ("metal", "cuda") and ram_gib < 48.0 and eff_ctx_check >= 32768:
-            kv_fmt = _best_kv(model, backend, sm, "nvfp4")
+            kv_fmt = _plan_auto_kv("nvfp4")
         else:
-            kv_fmt = _best_kv(model, backend, sm, "q8_0")
+            kv_fmt = _plan_auto_kv("q8_0")
         radix_prefix = False
         swap_adaptive = False
         conv_disk_mib = 0
         park_checkpoints = 0
         kv_block_cache = False
-        snap_dtype = "fp16" if (is_qwen4 and backend == "metal" and ram_gib <= 24.0) else None
+        snap_dtype = _plan_auto_snap(want_compact=(backend == "metal" and ram_gib <= 24.0))
 
     if ctx_ovr is not None:
         ctx = ctx_ovr
@@ -2879,13 +3077,58 @@ def plan_linger_profile(
     if ple_ovr is not None:
         ple_mode = ple_ovr if model["ple_direct_supported"] else None
     if snap_ovr is not None:
-        snap_dtype = snap_ovr if is_qwen4 else None
+        snap_res = _precision_guard.resolve_auto_snap_dtype(
+            arch=model["arch"],
+            backend=backend,
+            sm=sm,
+            ram_gib=ram_gib,
+            vram_gib=vram_gib,
+            all_weights_resident=all_weights_resident,
+            explicit_snap_dtype=snap_ovr,
+        )
+        snap_dtype = snap_res["snap_dtype"]
+        for w in snap_res["warnings"]:
+            _add_pg_warn(w)
     if radix_ovr is not None:
         radix_prefix = radix_ovr
     if swap_adaptive_ovr is not None:
         swap_adaptive = swap_adaptive_ovr
-    if draft_vocab_ovr is not None:
-        draft_vocab_on = draft_vocab_ovr and is_qwen4
+    has_draft_vocab_cap = any(
+        tok == "--draft-vocab" or tok.startswith("--draft-vocab=") for tok in extra_args
+    )
+    no_draft_extra = ("--no-draft" in extra_args)
+    draft_active_for_vocab = (not no_draft_extra) and (
+        bool(dflash2_path) or bool(model["has_mtp"]) or (not model["header_parsed"] and is_qwen4)
+    )
+    dv_dec = _precision_guard.resolve_auto_draft_vocab(
+        arch=model["arch"],
+        topology=topology,
+        vram_gib=vram_gib,
+        ram_gib=ram_gib,
+        all_weights_resident=all_weights_resident,
+        draft_enabled=draft_active_for_vocab,
+        has_draft_vocab_cap=has_draft_vocab_cap,
+        explicit_draft_vocab=draft_vocab_ovr,
+    )
+    draft_vocab_on = bool(dv_dec["enabled"])
+    if draft_vocab_on and dv_dec.get("reason"):
+        _add_reason(str(dv_dec["reason"]))
+
+    has_extra_threads = any(
+        tok == "--threads" or tok.startswith("--threads=") for tok in extra_args
+    )
+    if threads_ovr is not None:
+        threads_val: int | None = threads_ovr
+    elif has_extra_threads:
+        threads_val = None
+    else:
+        threads_val = _precision_guard.resolve_default_cpu_threads(
+            physical_cores=host["physical_cores"],
+            logical_cores=host["logical_cores"],
+            perf_cores=host["perf_cores"] or None,
+            eff_cores=host["eff_cores"] or None,
+            is_hybrid=host["is_hybrid"],
+        )
 
     # Lossless default across ALL tiers; lossy partial-cache opts require explicit --force-fast
     lossless = True
@@ -2919,12 +3162,15 @@ def plan_linger_profile(
             kv_whole = False
             kv_block_cache = False
             if is_qwen4 and snap_ovr is None:
-                snap_dtype = "fp16"
+                snap_dtype = _plan_auto_snap(want_compact=True, resident=False)
     elif kv_ovr is not None:
         _validate_explicit_kv(kv_ovr, model, backend, sm)
-        kv_fmt = kv_ovr
+        kv_res = _precision_guard.resolve_auto_kv(model, backend=backend, sm=sm, explicit_kv=kv_ovr)
+        kv_fmt = str(kv_res["kv"])
+        for w in kv_res["warnings"]:
+            _add_pg_warn(w)
     elif disable_basinkv:
-        kv_fmt = _best_kv(model, backend, sm, "q8_0")
+        kv_fmt = _plan_auto_kv("q8_0")
 
     if kv_whole_ovr and not basinkv_active:
         kv_whole = True
@@ -3127,8 +3373,15 @@ def plan_linger_profile(
         args.extend(["--window", str(win_ovr)])
     if expert_profile:
         args.extend(["--expert-profile", expert_profile])
-    if draft_vocab_on and draft_vocab_file and is_qwen4:
-        args.extend(["--draft-vocab-file", draft_vocab_file])
+    if threads_val is not None:
+        args.extend(["--threads", str(threads_val)])
+    if draft_vocab_on and is_qwen4:
+        if draft_vocab_file:
+            if Path(draft_vocab_file).is_file():
+                args.extend(["--draft-vocab-file", draft_vocab_file])
+            else:
+                draft_vocab_on = False
+                _add_pg_warn(_precision_guard.format_missing_draft_vocab_warning(draft_vocab_file))
     if dflash2_path:
         args.extend(["--dflash2", dflash2_path])
 
@@ -3282,12 +3535,15 @@ def plan_linger_profile(
         "swap_adaptive": swap_adaptive,
         "radix_prefix": radix_prefix,
         "draft_vocab": draft_vocab_on,
+        "threads": threads_val,
         "drafting": drafting,
         "batch_mtp": "auto" if "--batch-mtp" in args else None,
         "dflash2_concurrent": bool(tier_cfg["dflash2_concurrent"]),
         "ram_experts_mib": ram_experts_mib,
         "effort_position": effort_position,
         "reasoning_budget_tokens": reasoning_budget,
+        "quant_class": model["quant_class"],
+        "effective_bpw": model["effective_bpw"],
         "args": args,
     }
 
@@ -3308,6 +3564,8 @@ def plan_linger_profile(
         "offload_mode": offload_mode,
         "bottleneck_pool": bottleneck_pool,
         "error_code": error_code,
+        "quant_class": model["quant_class"],
+        "effective_bpw": model["effective_bpw"],
         "min_startup_mib": min_startup_dict,
         "memory_breakdown_mib": memory_breakdown_mib,
         "memory_bytes": memory_bytes,
@@ -3321,6 +3579,7 @@ def plan_linger_profile(
         "host": host,
         "reasons": reasons,
         "warnings": warnings,
+        "precision_guard_warnings": precision_guard_warnings,
         "strata_profile": strata_profile,
         "env": {},
     }
@@ -3567,6 +3826,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--draft-vocab", dest="draft_vocab", action="store_true", default=None)
     p.add_argument("--no-draft-vocab", dest="draft_vocab", action="store_false", default=None)
     p.add_argument("--draft-vocab-file", default=None, help="Curated draft vocab file path")
+    p.add_argument("--threads", type=int, default=None, help="Override CPU expert thread count (--threads)")
     p.add_argument("--expert-profile", default=None, help="Expert profile file path")
     p.add_argument("--trace", action="store_true", help="Enable --trace-events")
     p.add_argument("--api-monitor", action="store_true", help="Enable API monitor in server config")
@@ -3660,6 +3920,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "no_swap_adaptive": ns.no_swap_adaptive,
             "draft_vocab": ns.draft_vocab,
             "draft_vocab_file": ns.draft_vocab_file,
+            "threads": ns.threads,
             "expert_profile": ns.expert_profile,
             "dflash2": ns.dflash2,
             "vision_cpu": ns.vision_cpu,

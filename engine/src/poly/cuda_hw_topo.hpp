@@ -1107,10 +1107,9 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cuda_moe_nvfp4_fused_aux = true;
         d.solo_dcut_min_slope = 0.02;
         if (!ctx.is_muse_glimmer) {
-            // MuseGlimmer routes solo Leviathan D-cut via MuseGlimmer::default_solo_leviathan_dcut() so
-            // Q4_K keeps legacy behavior while native NVFP4 sm120_plan (m_gemm = pad16(t) = 16) disables
-            // D-cut to avoid 15x cudaGraphInstantiateWithFlags (~153 ms) graph capture storms.
-            d.solo_leviathan_dcut = true;
+            // Disabled by default: eliminates non-F0-measurable TVD distortion on SM120 96G;
+            // explicit STRATA_POLY_LEVIATHAN_DCUT=1 opt-in remains supported.
+            d.solo_leviathan_dcut = false;
             d.default_solo_prompt_batch = 16384;
             d.cuda_window_full_graph = true;
             d.cuda_shexp_side_overlap = true;

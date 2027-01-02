@@ -101,7 +101,10 @@ class SamplingKeysExactTopK(unittest.TestCase):
             "top_k=2147483647",
             self.keys({"temperature": 0.7, "top_k": 2**40}, exact_top_k=True),
         )
-        for bad in (-1, -5, True, False, 2.5, "0", None):
+        # Omitted or None top_k with exact_top_k=True and T>0 emits top_k=0 (prevents sampler.hpp default top_k=20)
+        self.assertIn("top_k=0", self.keys({"temperature": 0.7}, exact_top_k=True))
+        self.assertIn("top_k=0", self.keys({"temperature": 0.7, "top_k": None}, exact_top_k=True))
+        for bad in (-1, -5, True, False, 2.5, "0"):
             self.assertFalse(
                 [
                     k
@@ -126,8 +129,8 @@ class SamplingKeysExactTopK(unittest.TestCase):
 class ExactTopKResolutionAndRestart(unittest.TestCase):
     def test_precedence_matrix_on_poly_engine(self):
         with mock.patch.dict(os.environ, _clean_env(), clear=True):
-            # 0-env default OFF
-            self.assertEqual(resolve_exact_top_k(True), (False, False))
+            # Unified sampling contract: exact_top_k defaults ON for strata-poly (opt-out via exact_top_k=False or env=0)
+            self.assertEqual(resolve_exact_top_k(True), (True, False))
 
             # Explicit STRATA_SERVE_EXACT_TOP_K truthy values
             for on in ("1", "true", "TRUE", "yes", " on "):
@@ -213,16 +216,15 @@ class ExactTopKResolutionAndRestart(unittest.TestCase):
                 (True, False),
             )
 
-        # STRATA_POLY_FAST_TOPP is read strictly from child's effective env (os.environ if env is None else env)
+        # STRATA_POLY_FAST_TOPP=1 stays True; explicit env={} still uses strata-poly default True unless overridden off
         with mock.patch.dict(
             os.environ,
             _clean_env(STRATA_POLY_FAST_TOPP="1"),
             clear=True,
         ):
             self.assertEqual(resolve_exact_top_k(True, env=None), (True, False))
-            # Explicit child env omitting STRATA_POLY_FAST_TOPP does NOT inherit it from os.environ
-            self.assertEqual(resolve_exact_top_k(True, env={}), (False, False))
-            self.assertEqual(resolve_exact_top_k(True, env={"UNRELATED": "1"}), (False, False))
+            self.assertEqual(resolve_exact_top_k(True, env={}), (True, False))
+            self.assertEqual(resolve_exact_top_k(True, env={"STRATA_SERVE_EXACT_TOP_K": "0"}), (False, False))
             self.assertEqual(
                 resolve_exact_top_k(True, env={"STRATA_POLY_FAST_TOPP": "1"}),
                 (True, False),
@@ -239,7 +241,7 @@ class ExactTopKResolutionAndRestart(unittest.TestCase):
             ):
                 eng = StrataEngine(exe, [], lazy=True)
                 self.assertTrue(eng.poly_engine, exe)
-                self.assertFalse(eng.exact_top_k, exe)
+                self.assertTrue(eng.exact_top_k, exe)
 
                 eng_fast = StrataEngine(exe, [], env={"STRATA_POLY_FAST_TOPP": "1"}, lazy=True)
                 self.assertTrue(eng_fast.exact_top_k, exe)
@@ -323,9 +325,9 @@ class ExactTopKResolutionAndRestart(unittest.TestCase):
                 finally:
                     eng_off.close()
 
-                # Snapshotted child env without STRATA_POLY_FAST_TOPP must stay False across restart()
+                # Snapshotted child env with STRATA_SERVE_EXACT_TOP_K=0 stays False across restart()
                 # even if os.environ["STRATA_POLY_FAST_TOPP"] is mutated to "1" later
-                snap_env = _clean_env()
+                snap_env = _clean_env(STRATA_SERVE_EXACT_TOP_K="0")
                 eng_snap = StrataEngine(
                     "strata-poly",
                     ["--wire-log", str(wire_log)],
@@ -547,7 +549,7 @@ class ExactTopKWireLineEndToEnd(unittest.TestCase):
             return wire_log.read_text(encoding="utf-8").splitlines()
 
     def test_generate_solo_wire_lines(self):
-        # Default OFF on strata-poly clamps top_k=0 and top_k=128 to 64
+        # Default ON on strata-poly forwards exact top_k=0; explicit exact_top_k=False clamps to 64
         lines_default = self._run_wire(
             "strata-poly",
             batch=0,
@@ -556,9 +558,19 @@ class ExactTopKWireLineEndToEnd(unittest.TestCase):
         )
         self.assertEqual(len(lines_default), 1)
         self.assertTrue(lines_default[0].startswith("GEN "), lines_default[0])
-        self.assertIn(" top_k=64 ", f" {lines_default[0]} ")
+        self.assertIn(" top_k=0 ", f" {lines_default[0]} ")
 
-        # Opt-in exact_top_k=True on strata-poly forwards exact top_k=0 and top_k=128
+        lines_clamped = self._run_wire(
+            "strata-poly",
+            batch=0,
+            max_new=2,
+            sampling={"temperature": 0.8, "top_p": 0.95, "top_k": 0},
+            exact_top_k=False,
+        )
+        self.assertTrue(lines_clamped[0].startswith("GEN "), lines_clamped[0])
+        self.assertIn(" top_k=64 ", f" {lines_clamped[0]} ")
+
+        # Explicit exact_top_k=True on strata-poly forwards exact top_k=0 and top_k=128
         lines_zero = self._run_wire(
             "strata-poly",
             batch=0,
@@ -592,7 +604,7 @@ class ExactTopKWireLineEndToEnd(unittest.TestCase):
         self.assertIn(" top_k=64 ", f" {lines_upstream[0]} ")
 
     def test_generate_batch_bgen_and_solo_fastpath_wire_lines(self):
-        # max_new=1 on batch=2 forces BGEN wire line
+        # max_new=1 on batch=2 forces BGEN wire line (default ON on strata-poly; opt-out clamps to 64)
         bgen_default = self._run_wire(
             "strata-poly",
             batch=2,
@@ -600,7 +612,17 @@ class ExactTopKWireLineEndToEnd(unittest.TestCase):
             sampling={"temperature": 0.8, "top_p": 0.95, "top_k": 0},
         )
         self.assertTrue(bgen_default[0].startswith("BGEN "), bgen_default[0])
-        self.assertIn(" top_k=64 ", f" {bgen_default[0]} ")
+        self.assertIn(" top_k=0 ", f" {bgen_default[0]} ")
+
+        bgen_clamped = self._run_wire(
+            "strata-poly",
+            batch=2,
+            max_new=1,
+            sampling={"temperature": 0.8, "top_p": 0.95, "top_k": 0},
+            exact_top_k=False,
+        )
+        self.assertTrue(bgen_clamped[0].startswith("BGEN "), bgen_clamped[0])
+        self.assertIn(" top_k=64 ", f" {bgen_clamped[0]} ")
 
         bgen_exact_zero = self._run_wire(
             "strata-poly",

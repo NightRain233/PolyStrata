@@ -28,7 +28,9 @@ architecture governance checklist:
        residency sets inside engine/metal/src/poly/.
      - Verifies by-path tools/*.py scripts invoked by terminal/setup.py,
        strata_cli, or strata_control are covered by tools/packaging/package_terminal.py.
-     - Enforces monotonic cap on settings-register.json poly_only switches (<= 765).
+     - Enforces monotonic cap on settings-register.json poly_only switches (<= 785).
+     - Blocks re-enabling banned non-deterministic / non-F0-measurable tier-default-ON
+       toggles without an explicit signed-off exemption tag.
   6. Optional .cu.o ELF .text Size Check (--cu-obj-dir <dir>):
      Scans compiled .cu.o objects via pure-Python ELF section headers (with
      size/readelf fallback) and warns (> 8 MiB) / fails (> 16 MiB) on template
@@ -145,6 +147,43 @@ POLY_RESIDENCY_ALLOWLIST: frozenset[str] = frozenset(
         "engine/metal/src/poly/mtl4_backend.mm",
     }
 )
+# Known non-deterministic / non-F0-measurable tier-default toggles that must remain OFF by default
+# unless explicitly signed off via same-line `// arch-guard-exempt(default-toggle): <evidence>`.
+BANNED_TIER_DEFAULT_ON_TOGGLES: tuple[tuple[str, str, str], ...] = (
+    (
+        "engine/metal/src/poly/hw_topo.cpp",
+        "moe_gu_f16_k256",
+        "causes T=0 non-determinism and sampled accuracy degradation on M5 Ultra",
+    ),
+    (
+        "engine/metal/src/poly/hw_topo.hpp",
+        "moe_gu_f16_k256",
+        "causes T=0 non-determinism and sampled accuracy degradation on M5 Ultra",
+    ),
+    (
+        "engine/src/poly/cuda_hw_topo.hpp",
+        "solo_leviathan_dcut",
+        "causes non-F0-measurable TVD distortion on SM120 96G",
+    ),
+)
+# Per-model / base virtual default methods that must strictly return false/0 unless explicitly exempted.
+BANNED_DEFAULT_FALSE_METHODS: tuple[tuple[str, str, str], ...] = (
+    (
+        "engine/src/poly/muse_glimmer.cpp",
+        "default_solo_leviathan_dcut",
+        "causes non-F0-measurable TVD distortion on SM120 96G and Apple10",
+    ),
+    (
+        "engine/src/poly/engine.hpp",
+        "default_solo_leviathan_dcut",
+        "causes non-F0-measurable TVD distortion on SM120 96G and Apple10",
+    ),
+)
+_DEFAULT_TOGGLE_EXEMPT_RE = re.compile(r"//\s*arch-guard-exempt\(default-toggle\):\s*\S+")
+_ENV_OVERRIDE_LINE_RE = re.compile(
+    r"\b(?:std::)?getenv\s*\(|\bparse_optional_bool_env\s*\(|\benv_flag\w*\s*\("
+)
+_STRICT_FALSE_LITERALS: frozenset[str] = frozenset({"false", "0"})
 
 # ---- Check 6: .cu.o ELF .text Size Thresholds ----
 DEFAULT_CU_TEXT_WARN_MIB = 8.0
@@ -209,6 +248,131 @@ def _strip_cpp_comments(text: str) -> str:
         lambda m: m.group(0) if m.group(0)[0] in ('"', "'") else " ",
         text,
     )
+
+
+def _strip_cpp_comments_keep_lines(text: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok[0] in ('"', "'"):
+            return tok
+        nl = tok.count("\n")
+        return "\n" * nl if nl else " "
+
+    return _COMMENT_OR_STRING_RE.sub(_repl, text)
+
+
+def _find_matching_brace(code_text: str, open_idx: int) -> int:
+    """Return index of '}' matching code_text[open_idx] == '{', skipping string/char literals."""
+    depth = 0
+    i = open_idx
+    n = len(code_text)
+    while i < n:
+        ch = code_text[i]
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if code_text[i] == "\\":
+                    i += 2
+                    continue
+                if code_text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _check_banned_tier_default_toggles(repo_root: Path) -> list[str]:
+    violations: list[str] = []
+    for rel, field, reason in BANNED_TIER_DEFAULT_ON_TOGGLES:
+        fp = repo_root / rel
+        if not fp.is_file():
+            continue
+        raw_text = fp.read_text(encoding="utf-8", errors="replace")
+        if field not in raw_text:
+            continue
+        raw_lines = raw_text.splitlines()
+        code_text = _strip_cpp_comments_keep_lines(raw_text)
+        code_lines = code_text.splitlines()
+        pat = re.compile(
+            rf"\b(?:[A-Za-z_]\w*(?:\.|->))?{re.escape(field)}\s*"
+            rf"(?:(?P<op>(?:\||\^|&)?(?<![=!<>])=(?!=))\s*(?P<rhs>[^;{{}}]+)|"
+            rf"\{{(?P<brace_rhs>[^;{{}}]+)\}})"
+        )
+        for m in pat.finditer(code_text):
+            raw_rhs = m.group("rhs") if m.group("rhs") is not None else m.group("brace_rhs")
+            rhs_norm = (raw_rhs or "").strip()
+            if rhs_norm in _STRICT_FALSE_LITERALS:
+                continue
+            start_line = code_text.count("\n", 0, m.start()) + 1
+            end_line = code_text.count("\n", 0, m.end()) + 1
+            span_raw = raw_lines[start_line - 1 : end_line]
+            if any(_DEFAULT_TOGGLE_EXEMPT_RE.search(ln) for ln in span_raw):
+                continue
+            span_code = "\n".join(code_lines[start_line - 1 : end_line])
+            if _ENV_OVERRIDE_LINE_RE.search(span_code):
+                continue
+            op = m.group("op") or "{}"
+            violations.append(
+                f"banned non-false default toggle `{field} {op} {rhs_norm}` at {rel}:{start_line} ({reason}); "
+                f"keep default strictly false/0 (opt-in env override remains supported) or add "
+                f"`// arch-guard-exempt(default-toggle): <evidence>` with verified determinism and quality parity evidence"
+            )
+
+    for rel, method, reason in BANNED_DEFAULT_FALSE_METHODS:
+        fp = repo_root / rel
+        if not fp.is_file():
+            continue
+        raw_text = fp.read_text(encoding="utf-8", errors="replace")
+        if method not in raw_text:
+            continue
+        raw_lines = raw_text.splitlines()
+        code_text = _strip_cpp_comments_keep_lines(raw_text)
+        sig_pat = re.compile(
+            rf"\b(?:[A-Za-z_]\w*::)?{re.escape(method)}\s*\([^;{{}}]*\)[^{{;]*\{{"
+        )
+        for sm in sig_pat.finditer(code_text):
+            open_idx = sm.end() - 1
+            close_idx = _find_matching_brace(code_text, open_idx)
+            if close_idx < 0:
+                continue
+            body_start = open_idx + 1
+            body = code_text[body_start:close_idx]
+            ret_matches = list(re.finditer(r"\breturn\b(?P<expr>[^;{}]*);", body))
+            if not ret_matches:
+                sig_line = code_text.count("\n", 0, sm.start()) + 1
+                if not _DEFAULT_TOGGLE_EXEMPT_RE.search(raw_lines[sig_line - 1]):
+                    violations.append(
+                        f"banned default-toggle method `{method}()` has no literal `return false;` at "
+                        f"{rel}:{sig_line} ({reason}); return strictly false/0 or add "
+                        f"`// arch-guard-exempt(default-toggle): <evidence>` with verified determinism and quality parity evidence"
+                    )
+                continue
+            for rm in ret_matches:
+                expr_norm = rm.group("expr").strip()
+                if expr_norm in _STRICT_FALSE_LITERALS:
+                    continue
+                abs_start = body_start + rm.start()
+                abs_end = body_start + rm.end()
+                start_line = code_text.count("\n", 0, abs_start) + 1
+                end_line = code_text.count("\n", 0, abs_end) + 1
+                span_raw = raw_lines[start_line - 1 : end_line]
+                if any(_DEFAULT_TOGGLE_EXEMPT_RE.search(ln) for ln in span_raw):
+                    continue
+                violations.append(
+                    f"banned non-false default return `return {expr_norm};` in `{method}()` at "
+                    f"{rel}:{start_line} ({reason}); keep return strictly false/0 or add "
+                    f"`// arch-guard-exempt(default-toggle): <evidence>` with verified determinism and quality parity evidence"
+                )
+    return violations
 
 
 def _count_loc(text: str) -> int:
@@ -915,11 +1079,16 @@ def check_hygiene_regressions(
             f"exceeds monotonic cap {switch_cap} (+{poly_only_switches - switch_cap})"
         )
 
+    # 5e. Guard known non-deterministic / non-F0-measurable default-ON toggles in central topo
+    banned_default_toggle_hits = _check_banned_tier_default_toggles(repo_root)
+    errors.extend(banned_default_toggle_hits)
+
     return {
         "name": "hygiene_and_regressions",
         "status": "FAIL" if errors else "PASS",
         "chip_magic_violations": chip_hits,
         "residency_violations": residency_hits,
+        "banned_default_toggle_violations": banned_default_toggle_hits,
         "installer_scripts": bundle_info,
         "poly_only_switches": poly_only_switches,
         "poly_only_switches_cap": switch_cap,

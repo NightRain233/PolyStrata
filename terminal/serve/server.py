@@ -340,6 +340,20 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     vision_log_tail,
     vision_start_error,
 )
+from serve.server_parts.sampling_contract import (  # noqa: F401
+    ARCH_SAMPLING_REGISTRY,
+    CARD_PENALTIES,
+    EngineCapabilities,
+    GENERIC_SAFE_SAMPLING,
+    canonical_arch,
+    engine_capabilities,
+    resolve_config_model_arch,
+    resolve_default_sampling,
+    resolve_request_sampling,
+    resolve_service_arch,
+    serialize_pen_from_key,
+    serialize_sampling_keys,
+)
 from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file split)
     BadBody,
     CARD_PENALTIES,
@@ -388,6 +402,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     sampling_defaults_from_config,
     split_joined_args,
     tool_call_recovery_setting,
+    tool_call_recovery_value,
     undeclared_tool_calls_setting,
     warn_budget_over_ram,
     warn_tight_ram,
@@ -555,6 +570,24 @@ from serve.server_parts.minicpmo import (  # noqa: E402
     minicpmo_sampling,
     refresh_minicpmo_state,
     resolve_minicpmo_pad_id,
+)
+from serve.server_parts.loop_guard import (  # noqa: E402
+    HY4_THINK_END,
+    UnifiedLoopGuard,
+    apply_recover_sampling,
+    build_wrap_text,
+    copy_loop_guard_telemetry,
+    feed_bridge_tokens,
+    format_loop_hit_log,
+    log_wrap_transition,
+    loop_guard_prometheus_rows,
+    merge_service_loop_telemetry,
+    new_loop_guard_telemetry,
+    prepare_recover_prompt,
+    record_loop_action_telemetry,
+    record_parser_finish_totals,
+    resolve_think_end_id,
+    set_pen_from_orig_len,
 )
 from serve.server_parts.slot_prefix_cache import (  # noqa: E402
     invalidate_slot_turn_cache,
@@ -2504,15 +2537,11 @@ def resolve_exact_top_k(
     exact_top_k: bool | None = None,
     env: dict | None = None,
 ) -> tuple[bool, bool]:
-    """Resolve `(enabled, should_warn)` for opt-in exact `top_k` wire passthrough (`top_k=0` / `top_k > 64`).
+    """Resolve `(enabled, should_warn)` for exact `top_k` wire passthrough (`top_k=0` / `top_k > 64`).
 
-    Strictly scoped to `strata-poly` (`poly=True`). Non-poly engines always fail closed to `False` and
-    request a single warning when exact `top_k` was explicitly asked for via config or `STRATA_SERVE_EXACT_TOP_K`.
-
-    `STRATA_SERVE_EXACT_TOP_K` is a server-side toggle (explicit `env` overrides `os.environ`, otherwise
-    falls back to `os.environ`). `STRATA_POLY_FAST_TOPP` is read strictly from the child's effective
-    environment (`os.environ if env is None else env`), matching `subprocess.Popen(..., env=env)` so
-    auto-coupling stays synchronized with what the `strata-poly` child actually sees.
+    Strictly scoped to `strata-poly` (`poly=True`), where exact `top_k` is enabled by default unless
+    explicitly disabled via config `exact_top_k=False` or `STRATA_SERVE_EXACT_TOP_K=0`. Non-poly engines
+    always fail closed to `False` and request a single warning when exact `top_k` was explicitly asked for.
     """
     explicit = parse_exact_top_k(exact_top_k)
     serve_raw = _env_lookup("STRATA_SERVE_EXACT_TOP_K", env)
@@ -2525,10 +2554,7 @@ def resolve_exact_top_k(
         return explicit, False
     if serve_set:
         return serve_on, False
-    child = os.environ if env is None else env        # an explicit env replaces the parent's (as Popen(env=...) does)
-    if _parse_bool_env(child.get("STRATA_POLY_FAST_TOPP")):
-        return True, False
-    return False, False
+    return True, False
 
 
 _GRAMMAR_KEYS = (
@@ -3983,138 +4009,64 @@ class StrataEngine:
                     self._raise_if_fatal_gpu(s)
                     return False, s[4:].strip() or "GCOMP error", 0.0
 
+    def sampling_capabilities(self) -> EngineCapabilities:
+        return engine_capabilities(
+            poly=bool(getattr(self, "poly_engine", False)),
+            split=bool(getattr(self, "split_engine", False)),
+            hy4=bool(getattr(self, "hy4_engine", False)),
+            exact_top_k=getattr(self, "exact_top_k", None),
+        )
+
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
-        """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, PolyStrata's penalty window start. The all-cards split engine
-        (sFNX) counts its penalty window over the last penalty_last_n tokens of the whole context, so the continued prompt gives it the same window and the engine refuses the
-        key (GEN: unknown key pen_from): it is not sent.  Hy4-Flash (`strata-hy4`) refuses it too."""
-        if self.split_engine or getattr(self, "hy4_engine", False) or prompt_len <= orig_len:
-            return ""
-        return f" pen_from={orig_len - 1}"
+        """` pen_from=N` for a continuation leg (`strata-poly`: `orig_len`; upstream `strata`: `orig_len - 1`; `split`/`hy4`: omitted)."""
+        return serialize_pen_from_key(orig_len, prompt_len, caps=self.sampling_capabilities())
+
+    def _wire_sampling_keys(self, sampling: dict, *, max_tokens: int | None = None) -> str:
+        if "sampling_keys" in self.__dict__ or type(self).sampling_keys is not StrataEngine.sampling_keys:
+            sk_kw = {"hy4": getattr(self, "hy4_engine", False), "split": getattr(self, "split_engine", False)}
+            if getattr(self, "exact_top_k", False):
+                sk_kw["exact_top_k"] = True
+            return self.sampling_keys(sampling, **sk_kw)
+        return serialize_sampling_keys(
+            sampling,
+            caps=self.sampling_capabilities(),
+            max_tokens=max_tokens,
+            think_budget_wire_keys=self._think_budget_wire_keys,
+            projection_key=self.projection_key,
+        )
 
     @staticmethod
-    def sampling_keys(sampling: dict, *, hy4: bool = False, split: bool = False, exact_top_k: bool = False) -> str:
-        keys = ""
-        t = sampling.get("temperature")
-        if isinstance(t, (int, float)) and float(t) > 0.0:
-            keys += f" temperature={float(t)!r}"
-        tp = sampling.get("top_p")
-        if isinstance(tp, (int, float)) and float(tp) < 1.0:
-            keys += f" top_p={float(tp)!r}"
-        tk = sampling.get("top_k")
-        if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            if exact_top_k and not hy4 and not split:
-                keys += f" top_k={min(tk, _TOP_K_INT32_MAX)}"
+    def sampling_keys(
+        sampling: dict,
+        *,
+        hy4: bool = False,
+        split: bool = False,
+        exact_top_k: bool | None = None,
+        poly: bool = False,
+        caps: EngineCapabilities | None = None,
+        max_tokens: int | None = None,
+    ) -> str:
+        if caps is None:
+            if poly:
+                caps = engine_capabilities(poly=True, split=split, hy4=hy4, exact_top_k=exact_top_k)
+            elif exact_top_k and not hy4 and not split:
+                caps = EngineCapabilities(
+                    poly=False,
+                    split=False,
+                    hy4=False,
+                    supports_pen_from=True,
+                    supports_penalty_last_n_all=False,
+                    supports_exact_top_k=True,
+                )
             else:
-                # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
-                keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
-        mp = sampling.get("min_p")
-        if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
-            keys += f" min_p={float(mp)!r}"
-        rp = sampling.get("repetition_penalty")
-        rp_on = isinstance(rp, (int, float)) and float(rp) != 1.0
-        pf = sampling.get("frequency_penalty")
-        pf_on = isinstance(pf, (int, float)) and float(pf) != 0.0
-        pp = sampling.get("presence_penalty")
-        pp_on = isinstance(pp, (int, float)) and float(pp) != 0.0
-        if rp_on:
-            keys += f" penalty_repeat={float(rp)!r}"
-        if pf_on:
-            keys += f" penalty_freq={float(pf)!r}"
-        if pp_on:
-            keys += f" penalty_present={float(pp)!r}"
-        if rp_on or pf_on or pp_on:
-            # a penalty without a window counts over nothing: the engine's default is the last 64 tokens
-            pln = sampling.get("penalty_last_n")
-            if isinstance(pln, int) and not isinstance(pln, bool) and pln > 0:
-                keys += f" penalty_last_n={pln}"
-            else:
-                keys += " penalty_last_n=64"
-        seed = sampling.get("seed")
-        if isinstance(seed, int) and seed > 0:
-            keys += f" seed={seed}"
-        if hy4:
-            # Hy4-Flash (serve/hy4_kind.py): its GEN parser strictly rejects Flash-Next-only keys
-            # (cvec, ckpt, pin, hold, pipe, aux_cpus, img_keys, logprobs, allowed, bias).
-            for p in sampling.get("strata_hy4_images") or []:
-                keys += " image=" + hy4_kind.encode_path(p)
-            return keys
-        pad = sampling.get("image_pad")                 # an image request's (Service.run()); strata skips the key
-        if isinstance(pad, int) and not isinstance(pad, bool):
-            keys += f" image_pad={pad}"
-        # setup's calibration (tools/calibrate.py): engine settings for this request only, measured without a restart
-        tune = sampling.get("strata_tune")
-        if isinstance(tune, dict):
-            for k in ("pcie_frac", "spec_min_p"):
-                v = tune.get(k)
-                if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0:
-                    keys += f" {k}={float(v)!r}"
-            # a layer split's prompt chunks (--prefill-pipe): 0 off, 1 evened out, > 1 the rig's b/a in tokens
-            v = tune.get("prefill_pipe")
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 262144.0:
-                keys += f" pipe={float(v)!r}"
-            # --aux-cpus for this request: 1 puts the engine's threads that are neither pool workers nor the host on the
-            # spare CPUs, 0 leaves them where they were created (true/false or 1/0; the engine started without a spare CPU
-            # ignores a 1).  Anything else is not sent.
-            ac = tune.get("aux_cpus")
-            if isinstance(ac, bool) or (isinstance(ac, (int, float)) and ac in (0, 1)):
-                keys += f" aux_cpus={int(ac)}"
-        # the thinking budget's hold (HOLD_KEY): set by the server for an engine that says "hold", never by a client
-        hold = sampling.get(HOLD_KEY)
-        if (isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
-                and hold[0] > 0 and hold[1] >= 0):
-            keys += f" hold={hold[0]}:{hold[1]}"
-        # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
-        # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
-        if sampling.get("strata_checkpoint") is False:
-            keys += " ckpt=0"
-        # Hy4-Flash (serve/hy4_kind.py): its pictures are files the engine reads and encodes itself, one `image=<path>` key each, in prompt order (spaces and % in a path as %20 and %25)
-        for p in sampling.get("strata_hy4_images") or []:
-            keys += " image=" + hy4_kind.encode_path(p)
-        # #2228: the pictures' keys (hex, in prompt order): the engine matches a picture by them, not by its embeddings
-        ik = sampling.get("strata_img_keys")
-        if isinstance(ik, list) and ik and all(isinstance(k, str) and k and all(c in "0123456789abcdef" for c in k)
-                                               for k in ik):
-            keys += " img_keys=" + ",".join(ik)
-        if not split:
-            sp3d = sampling.get("strata_pos3d")
-            if isinstance(sp3d, str) and sp3d and not any(c.isspace() for c in sp3d):
-                keys += f" pos3d={sp3d}"
-        # "strata_prefix" (resolved by Service.resolve_prefix to {"tokens": N}): the first N prompt tokens are a shared
-        # prefix - the engine pins the checkpoint there.  Absent or unresolved = as before.
-        prefix = sampling.get("strata_prefix")
-        if isinstance(prefix, dict):
-            pn = prefix.get("tokens")
-            if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
-                keys += f" pin={pn}"
-        # logprobs: the engine writes an `LP` line after each `T` line (an engine without them ignores
-        # the key, so an older engine answers exactly as it did).  Absent = no LP lines at all.
-        k = top_logprobs(sampling)
-        if k is not None:
-            keys += f" logprobs={k}"
-            ids = allowed_ids(sampling)
-            if ids:
-                # only these ids are printed; the engine's comma-separated list, renormalised below
-                keys += " allowed=" + ",".join(str(i) for i in ids)
-        if not split:
-            gid = sampling.get(GRAMMAR_KEY)
-            if isinstance(gid, str) and gid and all(c in "0123456789abcdef" for c in gid):
-                keys += f" grammar={gid}"
-                gtrig = sampling.get(GRAMMAR_TRIG_KEY)
-                if isinstance(gtrig, str) and gtrig and StrataEngine._GTRIG_RE.fullmatch(gtrig):
-                    keys += f" gtrig={gtrig}"
-                gban = sampling.get(GRAMMAR_BAN_KEY)
-                if isinstance(gban, str) and gban and StrataEngine._GBAN_RE.fullmatch(gban):
-                    keys += f" gban={gban}"
-                gtool = sampling.get(GRAMMAR_TOOL_KEY)
-                if isinstance(gtool, str) and gtool and StrataEngine._GTOOL_RE.fullmatch(gtool):
-                    keys += f" gtool={gtool}"
-                gr = sampling.get(GRAMMAR_REPLAY_KEY)
-                if isinstance(gr, int) and not isinstance(gr, bool) and gr > 0:
-                    keys += f" greplay={gr}"
-            tb = sampling.get(THINK_BUDGET_KEY)
-            if isinstance(tb, dict) and not hy4:
-                keys += StrataEngine._think_budget_wire_keys(tb)
-        return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+                caps = engine_capabilities(poly=False, split=split, hy4=hy4, exact_top_k=False)
+        return serialize_sampling_keys(
+            sampling,
+            caps=caps,
+            max_tokens=max_tokens,
+            think_budget_wire_keys=StrataEngine._think_budget_wire_keys,
+            projection_key=StrataEngine.projection_key,
+        )
 
     @staticmethod
     def _think_budget_wire_keys(tb: dict) -> str:
@@ -7767,13 +7719,10 @@ class StrataEngine:
                 base_greplay = raw_gr
 
         def _build_keys0(eff_sampling) -> str:
-            sk_kw = {"hy4": hy4, "split": split}
-            if getattr(self, "exact_top_k", False):
-                sk_kw["exact_top_k"] = True
-            k0 = self.sampling_keys(
+            k0 = self._wire_sampling_keys(
                 {k: v for k, v in (eff_sampling or {}).items()
                  if k not in (HOLD_KEY, THINK_BUDGET_KEY, PREFIX_AT_KEY, EXTRA_MARKS_KEY, GRAMMAR_SPEC_KEY, GRAMMAR_REPLAY_KEY)},
-                **sk_kw,
+                max_tokens=int(max_new) if isinstance(max_new, int) else None,
             )   # (hold=, think_budget=, and greplay= go on per leg: leg_keys below)
             # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
             # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
@@ -7821,7 +7770,12 @@ class StrataEngine:
                 if r_cnt > 0:
                     k += f" greplay={r_cnt}"
             return k
-        orig_len = len(prompt)  # a leg that continues (prompt + what it generated) names where the reply began: pen_from, the penalty window's start
+        orig_len = len(prompt)  # this call's initial prompt length (RESUME / reused_done / BYIELD / recent_seq)
+        pf_orig = getattr(cancel, "_strata_pen_from", None)
+        if pf_orig is None:
+            pf_orig = getattr(cancel, "_strata_pen_from_orig_len", None)
+        pen_from_orig = (pf_orig if isinstance(pf_orig, int) and not isinstance(pf_orig, bool) and 0 < pf_orig < orig_len
+                         else orig_len)  # where the reply began: pen_from for continuation legs
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path / quantum yield
         carried_last = None  # last dict already folded into `carry` (avoids double-counting if cancelled while paused)
@@ -8015,7 +7969,7 @@ class StrataEngine:
                 else:
                     alone = False
                 if alone and left > 1 and not (has_grammar and not can_grammar_replay) and not (not embeddings and self._turn_in_slot(prompt)):
-                    pf = self.pen_from_key(orig_len, len(prompt))
+                    pf = self.pen_from_key(pen_from_orig, len(prompt))
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
@@ -8647,7 +8601,7 @@ class StrataEngine:
                     resuming_slot = False
                     while not sq[slot].empty():
                         sq[slot].get_nowait()
-                    pf = self.pen_from_key(orig_len, len(prompt))
+                    pf = self.pen_from_key(pen_from_orig, len(prompt))
                     sr = " slot_read=1" if self.slot_read else ""    # (the engine may answer without a token: adm_from)
                     prev_live = self.slot_live[slot] if slot < len(self.slot_live) else None
                     if isinstance(prev_live, dict) and prev_live.get("initial_reused") is not None:
@@ -9789,12 +9743,14 @@ class StrataEngine:
         split = getattr(self, 'split_engine', False)
         if prefill_only and sampling:
             sampling = {k: v for k, v in sampling.items() if k not in _GRAMMAR_KEYS}
-        sk_kw = {"hy4": hy4, "split": split}
-        if getattr(self, "exact_top_k", False):
-            sk_kw["exact_top_k"] = True
-        keys = self.sampling_keys(
+        keys = self._wire_sampling_keys(
             {k: v for k, v in (sampling or {}).items() if k not in (PREFIX_AT_KEY, EXTRA_MARKS_KEY)},
-            **sk_kw)
+            max_tokens=int(max_new) if isinstance(max_new, int) else None)
+        pf_orig = getattr(cancel, "_strata_pen_from", None)
+        if pf_orig is None:
+            pf_orig = getattr(cancel, "_strata_pen_from_orig_len", None)
+        if not prefill_only and isinstance(pf_orig, int) and not isinstance(pf_orig, bool) and 0 < pf_orig < len(ids):
+            keys += self.pen_from_key(pf_orig, len(ids))
         if getattr(getattr(cancel, "_strata_decision", None), "field", None) is None:
             keys += "" if hy4 else self.turn_key(ids)
             keys += "" if embeddings else self.prefix_key(sampling, ids)
@@ -12010,7 +11966,7 @@ class Service:
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
-        self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
+        self.reasoning_close_retry = True             # #1053: default on; close thinking once when a reply ends inside it
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
@@ -12074,7 +12030,8 @@ class Service:
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
                        "drafts_offered": 0, "drafts_accepted": 0,   # #457: the MTP drafts, summed where reported
-                       "degenerate_loop_aborts": 0}
+                       "degenerate_loop_aborts": 0,
+                       "loop_guard": new_loop_guard_telemetry()}
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         # /metrics/prometheus' two throughput gauges need the totals as they stood at the last scrape, because
         # llama.cpp averages them over the window between two scrapes (#2341).
@@ -12115,7 +12072,7 @@ class Service:
         self.vision_no_shrink = False                    # the engine said its cache never shrinks (no --vram-elastic)
         self.vision_no_shrink_said = False
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
-        self.reasoning_loop_recovery = False
+        self.reasoning_loop_recovery = "wrap"
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.thinking_max_codeblocks = 0                 # opt-in: close thinking after N completed ``` code blocks (0: off)
@@ -13660,9 +13617,18 @@ class Service:
         return not v.alive()
 
     def _is_poly_engine(self) -> bool:
-        if poly_engine({"exe": getattr(self.engine, "exe", "")}):
+        eng = getattr(self, "engine", None)
+        if eng is None:
+            return False
+        if getattr(eng, "poly_engine", False) or poly_engine({"exe": getattr(eng, "exe", "")}):
             return True
-        info = getattr(self.engine, "info", None) or {}
+        raw_engines = getattr(eng, "engines", None)
+        if isinstance(raw_engines, (list, tuple)) and any(getattr(sub, "poly_engine", False) for sub in raw_engines):
+            return True
+        dec = getattr(eng, "decode", None)
+        if dec is not None and not callable(dec) and getattr(dec, "poly_engine", False):
+            return True
+        info = getattr(eng, "info", None) or {}
         return "co_read" in info or "sessions" in info
 
     def _poly_startup_reserve(self) -> int:
@@ -14843,6 +14809,7 @@ class Service:
                 s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
             hist = list(self.history)
             totals = dict(self.totals)
+            totals["loop_guard"] = copy_loop_guard_telemetry(totals.get("loop_guard"))
         now = time.time()
         live = self._live_state(s, now)
         if hasattr(self.engine, "replica_view"):        # opt-in replicas: each one's state and requests routed to it
@@ -15050,6 +15017,7 @@ class Service:
              t.get("tool_args_repaired", 0)),
             ("strata:degenerate_loop_aborts_total", "counter", "Replies stopped early by the degenerate output / tool-call loop circuit breaker",
              t.get("degenerate_loop_aborts", 0)),
+            *loop_guard_prometheus_rows(t),
             ("strata:model_loaded", "gauge", "1 while the model is loaded", int(self.loaded())),
         ]
         # #6081: the conversation cache from the engine's log: parks, restores, evictions and the refused parks by reason
@@ -18471,8 +18439,6 @@ class Service:
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         # the model card's sampling for this thinking state, then the config's block, then the settings shared with
         # apps; the request's own fields win over all of them
-        # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling,
-        # omitted sampling parameters remain greedy so MTP drafts are not silently disabled by model card defaults.
         explicit_thinking = self._explicitly_asked_thinking(sampling)
         raw_grammar_spec = (sampling or {}).get(GRAMMAR_SPEC_KEY)
         is_tool_grammar = False
@@ -18498,22 +18464,20 @@ class Service:
             grammar_spec = None
         if isinstance(sampling, dict) and "_strata_effort_defaulted" in sampling:
             sampling = {k: v for k, v in sampling.items() if k != "_strata_effort_defaulted"}
-        mtp_greedy = self.has_mtp and not request_asks_sampling(sampling, self.shared, self.sampling_defaults)
-        card = {} if mtp_greedy else (
-            minicpmo_sampling(thinking) if refresh_minicpmo_state(self) else model_card_sampling(
-                self.model_arch, thinking,
-                greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
-            )
-        )
         raw_req_sampling = sampling if isinstance(sampling, dict) else {}
         req_has_budget = any(raw_req_sampling.get(k) is not None for k in _REASONING_BUDGET_KEYS)
-        defaults = {**card, **self.sampling_defaults, **self.shared}
-        if defaults:                   # the request's own fields win (explicit 0 stays greedy)
-            req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
-            if any(k in req_values for k in _REASONING_BUDGET_KEYS):
-                for key in _REASONING_BUDGET_KEYS:
-                    defaults.pop(key, None)
-            sampling = {**defaults, **req_values}
+        is_minicpmo = bool(refresh_minicpmo_state(self))
+        sampling = resolve_request_sampling(
+            arch=resolve_service_arch(self),
+            thinking=thinking,
+            sampling=raw_req_sampling,
+            sampling_defaults=self.sampling_defaults,
+            shared=self.shared,
+            minicpmo=is_minicpmo,
+            minicpmo_card=minicpmo_sampling(thinking) if is_minicpmo else None,
+            fallback_generic=self._is_poly_engine(),
+            reasoning_budget_keys=_REASONING_BUDGET_KEYS,
+        )
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys;
         # allow_zero=True applies ONLY to explicit client request keys (never to shared/config default 0 = unlimited).
         native_budget_ok = self._engine_supports_native_think_budget()
@@ -18571,13 +18535,22 @@ class Service:
             tools, declared_only, deferred = None, True, False
         parser_tools = None if suppress_tools else with_history_tools(tools, sampling)
         parser_deferred = False if suppress_tools else (deferred or self.undeclared_tool_calls == "call")
+        parser_think_end = (
+            HY4_THINK_END if self.hy4 else
+            "<channel|>" if self.call_format == "gemma" else
+            "[/THINK]" if self.call_format == "mistral" else THINK_END
+        )
+        parser_think_end_id = resolve_think_end_id(
+            self.tok, parser_think_end, call_format=self.call_format, parser_cls=self.parser_cls,
+        )
         parser = self.parser_cls(thinking=thinking, tools=parser_tools, stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=parser_deferred,   # #4622: opt-in, as for a deferred tool
                                  call_format=self.call_format, opened=opened, compact_think=self.compact_think,
-                                 plain_content=bool(grammar_spec and not is_tool_grammar))
+                                 plain_content=bool(grammar_spec and not is_tool_grammar),
+                                 think_end_id=parser_think_end_id)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
-        run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
+        repeated = False                                # #606: L1 single-token run detected by UnifiedLoopGuard
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
@@ -18624,7 +18597,6 @@ class Service:
         vision_prefill_completed = False
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
-        reasoning_ids: list[int] = []
         recovery_attempted = False
         loop_recovery = self.reasoning_loop_recovery
         wrap_loops = loop_recovery == "wrap"
@@ -18633,8 +18605,15 @@ class Service:
         drain_align_retries = 0
         wrap_pending = False
         wrap_pending_meta = None
-        loop_guard = DegenerateLoopGuard(self.tok) if self.degenerate_loop_guard else None
+        loop_guard = UnifiedLoopGuard(
+            self.tok,
+            repeat_stop_tokens=self.repeat_stop_tokens,
+            enable_content_guard=self.degenerate_loop_guard,
+            enable_reasoning_cycles=wrap_loops,
+        )
         degenerate_loop: str | None = None
+        abort_hit: LoopHit | None = None
+        pending_reasoning_hit: LoopHit | None = None
         last_unread = 0
         was_post_call_lookahead = False
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
@@ -18853,6 +18832,7 @@ class Service:
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
                     prompt, thought = ids, 0            # thought: the reasoning tokens so far (the budget's count)
+                    pen_from_idx = len(ids)             # reply start index in `prompt` (recomputed on recover_prompt)
                     # Re-check capability after ensure_loaded() in case the engine was lazy-started.
                     native_budget_ok = self._engine_supports_native_think_budget()
                     if explicit_zero_budget:
@@ -19027,9 +19007,10 @@ class Service:
                             and not force
                             and not (grammar_spec is not None and not is_tool_grammar)
                         )
+                        set_pen_from_orig_len(cancel, pen_from_idx if len(prompt) > pen_from_idx else None)
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
-                        recover_prompt, loop_wrap_score, loop_wrap_period = None, None, None
+                        recover_prompt, loop_wrap_score, loop_wrap_period, loop_wrap_hit = None, None, None, None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; wrap up the thinking; closed
                         script_unlocked = False                 # auto script_filter unlocked a script mid-reply (#1967)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
@@ -19097,10 +19078,10 @@ class Service:
                                             field is not None
                                             and parser.fast_path_ok(field)
                                             and (field != "reasoning_content" or ((not budget or native_budget_active) and max_codeblocks <= 0))
-                                            and (field != "content" or loop_guard is None or loop_guard.fast_path_ok())
+                                            and (field != "content" or loop_guard.fast_path_ok())
                                         ):
                                             cand = []
-                                            sim_run_tok, sim_run_len = run_tok, run_len
+                                            sim_run_tok, sim_run_len = loop_guard.run_tok, loop_guard.run_len
                                             cap_n = max(0, max_new - n)
                                             if (
                                                 field == "reasoning_content"
@@ -19118,6 +19099,8 @@ class Service:
                                             for tid in rem_toks:
                                                 if len(cand) >= cap_n or tid in self.stop_ids:
                                                     break
+                                                if field == "reasoning_content" and parser_think_end_id is not None and tid == parser_think_end_id:
+                                                    break
                                                 nxt_rl = sim_run_len + 1 if tid == sim_run_tok else 1
                                                 if self.repeat_stop_tokens and nxt_rl >= self.repeat_stop_tokens:
                                                     break
@@ -19125,7 +19108,7 @@ class Service:
                                                 cand.append(tid)
                                             if cand:
                                                 sc = stops.first_bytes() if (stops is not None and field == "content") else b""
-                                                if field == "content" and loop_guard is not None:
+                                                if field == "content" and self.degenerate_loop_guard:
                                                     sc = sc + b">["
                                                 pfx = sse_fast["prefixes"][0 if field == "content" else 1]
                                                 fast_res = sse_fast["ext"].feed_tokens_plain_sse(
@@ -19147,24 +19130,23 @@ class Service:
                                                             trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                                     raw_ids.extend(used)
                                                     seg.extend(used)
-                                                    for tid in used:
-                                                        run_len = run_len + 1 if tid == run_tok else 1
-                                                        run_tok = tid
+                                                    batch_state = "reasoning" if field == "reasoning_content" else "content"
+                                                    batch_check_cycles = (
+                                                        (wrap_loops and not recovery_count and not recovery_attempted)
+                                                        if batch_state == "reasoning" else True
+                                                    )
+                                                    batch_hit = loop_guard.feed_plain_batch(
+                                                        used, joined, state=batch_state, check_cycles=batch_check_cycles,
+                                                    )
                                                     if field == "reasoning_content":
                                                         thinking_n += consumed
                                                         if native_budget_active:
                                                             thought += consumed
                                                         if loop_recovery:
                                                             reasoning_text += joined
-                                                        if wrap_loops:
-                                                            reasoning_ids.extend(used)
-                                                            if len(reasoning_ids) > LOOP_TOKEN_KEEP * 2:
-                                                                del reasoning_ids[:-LOOP_TOKEN_KEEP]
                                                     else:
                                                         hold.record_plain_sent(joined)
                                                         answered = True
-                                                        if loop_guard is not None:
-                                                            loop_guard.record_plain_batch(used, joined)
                                                     parser.record_plain(joined)
                                                     if joined:
                                                         tail = (tail + joined)[-2:]
@@ -19182,6 +19164,21 @@ class Service:
                                                         last_out = now_pc
                                                         yield "sse_batch", (field, sse_bytes, joined)
                                                     rem_toks = rem_toks[consumed:]
+                                                    if batch_hit is not None:
+                                                        if batch_hit.level == "L1":
+                                                            repeated, abort_hit, finish = True, batch_hit, "length"
+                                                            record_loop_action_telemetry(loop_guard.telemetry, "aborts")
+                                                            break
+                                                        if batch_state == "reasoning" and wrap_loops and not recovery_count and not recovery_attempted:
+                                                            repeat_coverage = batch_hit.coverage
+                                                            loop_wrap_score, loop_wrap_period, loop_wrap_hit = batch_hit.hesitation, batch_hit.period, batch_hit
+                                                            wrap = True
+                                                            if _trigger_continuation():
+                                                                break
+                                                        elif batch_state == "content":
+                                                            degenerate_loop, abort_hit, finish = batch_hit.summary(), batch_hit, "length"
+                                                            record_loop_action_telemetry(loop_guard.telemetry, "aborts")
+                                                            break
                                                     if cancel.is_set() or (rem_toks and n >= max_new):
                                                         break
                                 else:
@@ -19220,12 +19217,12 @@ class Service:
                                     raw_ids.append(t)
                                     seg.append(t)
                                     thinking_n += parser.state in ("reasoning", "rcall")
-                                    run_len = run_len + 1 if t == run_tok else 1
-                                    run_tok = t
-                                    if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
+                                    l1_hit = loop_guard.check_single_token_run(t, state=parser.state)
+                                    if l1_hit is not None:
                                         if draining_stop:
                                             wrap = opens = script_unlocked = natural_think_closed = False
-                                        repeated = True     # #606: a degenerate output, not an answer: end it here
+                                        repeated, abort_hit = True, l1_hit
+                                        record_loop_action_telemetry(loop_guard.telemetry, "aborts")
                                         stop_gen = True
                                         break
                                     piece = detok.push(t)
@@ -19237,14 +19234,7 @@ class Service:
                                                 script_unlocked = True
                                     tail = (tail + piece)[-2:]
                                     prev_state = parser.state
-                                    evs = cut(parser.feed(piece))
-                                    if wrap_loops:
-                                        if parser.state in ("reasoning", "rcall"):
-                                            reasoning_ids.append(t)
-                                            if len(reasoning_ids) > LOOP_TOKEN_KEEP * 2:
-                                                del reasoning_ids[:-LOOP_TOKEN_KEEP]
-                                        elif reasoning_ids:
-                                            reasoning_ids.clear()
+                                    evs = cut(parser.feed(piece, token_id=t))
                                     if evs:
                                         pending_note_evs.extend(evs)
                                     now_pc = time.perf_counter()
@@ -19275,11 +19265,11 @@ class Service:
                                     if draining_stop:
                                         if wrap and parser.state not in ("reasoning", "rcall"):
                                             wrap = False
-                                            loop_wrap_score = None
-                                            loop_wrap_period = None
+                                            loop_wrap_score = loop_wrap_period = loop_wrap_hit = None
                                             wrap_reason = ""
                                             wrap_pending = False
                                             wrap_pending_meta = None
+                                            pending_reasoning_hit = None
                                             budget = st["thinking_budget"] = None
                                             natural_think_closed = True
                                     if wrap_pending and not draining_stop:
@@ -19287,12 +19277,13 @@ class Service:
                                             wrap_pending = False
                                             wrap_pending_meta = None
                                             wrap_reason = ""
+                                            pending_reasoning_hit = None
                                             budget = st["thinking_budget"] = None
                                         elif parser.state == "reasoning" and parser.clean and not detok.pending():
                                             if budget is not None:
                                                 thought += 1
                                             if wrap_pending_meta is not None:
-                                                loop_wrap_score, loop_wrap_period, wrap_reason = wrap_pending_meta
+                                                loop_wrap_score, loop_wrap_period, wrap_reason, loop_wrap_hit = wrap_pending_meta
                                             wrap_pending = False
                                             wrap_pending_meta = None
                                             wrap = True
@@ -19324,97 +19315,92 @@ class Service:
                                             if _trigger_continuation():
                                                 stop_gen = True
                                                 break
-                                    if loop_guard is not None:
-                                        if prev_state in ("reasoning", "rcall") and parser.state not in ("reasoning", "rcall"):
+                                    if prev_state in ("reasoning", "rcall") and parser.state not in ("reasoning", "rcall"):
+                                        loop_guard.reset()
+                                        pending_reasoning_hit = None
+                                        last_unread = parser.unread
+                                        was_post_call_lookahead = False
+                                    elif parser.state in ("content", "call", "json", "invoke"):
+                                        in_post_call_lookahead = (
+                                            parser.state == "call" and getattr(parser, "_pending_call", -1) >= 0
+                                        )
+                                        if (in_post_call_lookahead and not was_post_call_lookahead) or any(
+                                            ev.kind == "tool_call" for ev in evs
+                                        ):
+                                            loop_guard.has_malformed_tool = False
+                                        was_post_call_lookahead = in_post_call_lookahead
+                                        new_unread = parser.unread > last_unread
+                                        last_unread = parser.unread
+                                        guard_state = "content" if in_post_call_lookahead else parser.state
+                                        guard_hit = loop_guard.feed(
+                                            t, piece, state=guard_state, malformed_tool=new_unread, check_run=False,
+                                        )
+                                        if guard_hit is not None:
+                                            if draining_stop:
+                                                wrap = opens = script_unlocked = natural_think_closed = False
+                                            degenerate_loop, abort_hit, finish = guard_hit.summary(), guard_hit, "length"
+                                            record_loop_action_telemetry(loop_guard.telemetry, "aborts")
+                                            stop_gen = True
+                                            break
+                                    elif parser.state in ("reasoning", "rcall"):
+                                        if prev_state not in ("reasoning", "rcall"):
                                             loop_guard.reset()
-                                            last_unread = parser.unread
-                                            was_post_call_lookahead = False
-                                        elif parser.state in ("content", "call", "json", "invoke"):
-                                            in_post_call_lookahead = (
-                                                parser.state == "call" and getattr(parser, "_pending_call", -1) >= 0
+                                            pending_reasoning_hit = None
+                                        if wrap_loops and not recovery_count and not recovery_attempted:
+                                            r_hit = loop_guard.feed(
+                                                t, piece, state=parser.state, check_run=False,
+                                                check_cycles=(pending_reasoning_hit is None),
                                             )
-                                            if (in_post_call_lookahead and not was_post_call_lookahead) or any(
-                                                ev.kind == "tool_call" for ev in evs
-                                            ):
-                                                loop_guard.has_malformed_tool = False
-                                            was_post_call_lookahead = in_post_call_lookahead
-                                            new_unread = parser.unread > last_unread
-                                            last_unread = parser.unread
-                                            guard_state = "content" if in_post_call_lookahead else parser.state
-                                            guard_hit = loop_guard.feed(
-                                                t, piece, state=guard_state, malformed_tool=new_unread
-                                            )
-                                            if guard_hit is not None:
-                                                if draining_stop:
-                                                    wrap = opens = script_unlocked = natural_think_closed = False
-                                                degenerate_loop = guard_hit
-                                                finish = "length"
-                                                stop_gen = True
-                                                break
+                                            if r_hit is not None:
+                                                pending_reasoning_hit = r_hit
                                     if rec_entry is not None and (
                                         answered
                                         or (prev_state in ("reasoning", "rcall")
                                             and parser.state not in ("reasoning", "rcall"))
                                     ):
                                         rec_entry = None
-                                    if (not draining_stop and loop_recovery and not recovery_count
-                                            and not recovery_attempted and parser.state == "reasoning"
-                                            and n >= next_loop_check and not parser.buf and not parser.pending
-                                            and not detok.pending() and (not wrap_loops or parser.clean)):
+                                    clean_reasoning = (
+                                        not draining_stop and loop_recovery and not recovery_count
+                                        and not recovery_attempted and parser.state == "reasoning"
+                                        and not parser.buf and not parser.pending and not detok.pending()
+                                        and (not wrap_loops or parser.clean)
+                                    )
+                                    if clean_reasoning and pending_reasoning_hit is not None:
+                                        repeat_coverage = pending_reasoning_hit.coverage
+                                        loop_wrap_score = pending_reasoning_hit.hesitation
+                                        loop_wrap_period = pending_reasoning_hit.period
+                                        loop_wrap_hit, pending_reasoning_hit = pending_reasoning_hit, None
+                                        wrap = True
+                                        if _trigger_continuation():
+                                            stop_gen = True
+                                            break
+                                    elif clean_reasoning and n >= next_loop_check:
                                         next_loop_check = n + loop_check_step
-                                        repeat_coverage = reasoning_repeat_coverage(reasoning_text)
-                                        if wrap_loops:
-                                            hesitation_score = reasoning_hesitation_score(reasoning_text)
-                                            token_loop_period = None
-                                            if (repeat_coverage < LOOP_COVERAGE
-                                                    and hesitation_score < LOOP_HESITATION_THRESHOLD):
-                                                token_loop_period = reasoning_token_loop_period(
-                                                    reasoning_ids, self.tok
-                                                )
-                                                if token_loop_period is not None:
-                                                    repeat_coverage = 1.0
-                                            if (repeat_coverage >= LOOP_COVERAGE
-                                                    or hesitation_score >= LOOP_HESITATION_THRESHOLD
-                                                    or token_loop_period is not None):
-                                                loop_wrap_score = hesitation_score
-                                                loop_wrap_period = token_loop_period
+                                        prose_hit, repeat_coverage, hesitation_score = loop_guard.check_reasoning_prose(
+                                            reasoning_text, wrap_mode=wrap_loops,
+                                        )
+                                        if prose_hit is not None:
+                                            if wrap_loops:
+                                                loop_wrap_score, loop_wrap_period, loop_wrap_hit = hesitation_score, None, prose_hit
                                                 wrap = True
                                                 if _trigger_continuation():
-                                                    stop_gen = True   # leave both token loops before continuing
+                                                    stop_gen = True
                                                     break
-                                        elif repeat_coverage >= LOOP_COVERAGE:
-                                            if loop_recovery == "stop":
-                                                looped = True        # #728: end the reply here, as for a repeated token
+                                            elif loop_recovery == "stop":
+                                                looped, abort_hit = True, prose_hit
+                                                record_loop_action_telemetry(loop_guard.telemetry, "aborts")
                                                 stop_gen = True
                                                 break
-                                            recovery_attempted = True
-                                            if not emb and not hy4_images and n < max_new:   # "recover": not for a request with pictures
-                                                recover_prompt = None
-                                                used_layer1 = False
-                                                if rec_entry is not None and rec_entry[0] == ids:
-                                                    action = rec_entry[1]
-                                                    if action == "skip":
-                                                        used_layer1 = True
-                                                    else:
-                                                        try:
-                                                            low_ids = action()
-                                                            used_layer1 = True
-                                                        except Exception:
-                                                            low_ids = None
-                                                        if low_ids is not None:
-                                                            recover_prompt = low_ids + list(raw_ids)
+                                            else:
+                                                recovery_attempted = True
+                                                recover_prompt = prepare_recover_prompt(
+                                                    self, ids, raw_ids, rec_entry,
+                                                    emb=emb, hy4_images=hy4_images, n=n, max_new=max_new,
+                                                )
                                                 rec_entry = None
-                                                if not used_layer1:
-                                                    recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
-                                                ctx_now = self.reported_ctx()
-                                                if (recover_prompt is not None and ctx_now > CTX_SLACK
-                                                        and len(recover_prompt) >= ctx_now - CTX_SLACK):
-                                                    recover_prompt = None
                                                 if recover_prompt is not None:
                                                     stop_gen = True
                                                     break
-                                            else:
-                                                rec_entry = None
                                     if budget and not native_budget_active and parser.state in ("reasoning", "rcall"):
                                         if parser.state == "reasoning" or draining_stop:
                                             thought += 1
@@ -19485,6 +19471,7 @@ class Service:
                             leaving = True                  # the STOP below is ended, but no error replaces this
                             raise
                         finally:
+                            set_pen_from_orig_len(cancel, None)
                             if sse_fast is not None:
                                 cancel._strata_yield_batches = False
                             if pending_note_evs or n > 0:
@@ -19574,40 +19561,43 @@ class Service:
                                     max_new = n + ctx_room
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
-                            # Only the two settings that keep the same words coming are raised (temperature to at
-                            # least 1.0, presence penalty to at least 1.5): a client's top_p and top_k are never
-                            # touched, and its own request dict is copied, not changed.
-                            want = (max(1.0, float((sampling or {}).get("temperature") or 0)),
-                                    max(1.5, float((sampling or {}).get("presence_penalty") or 0)))
-                            if want != tuple(float((sampling or {}).get(k) or 0)
-                                             for k in ("temperature", "presence_penalty")):
-                                sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
+                            sampling = apply_recover_sampling(sampling)
                             prompt = recover_prompt
+                            pen_from_idx = len(recover_prompt) - len(raw_ids)
                             self._record_reasoning_recovery(st, trace, recovery_count, repeat_coverage)
                             print(f"[strata] repeated reasoning detected at {n} tokens "
                                   f"(coverage={repeat_coverage:.3f}); resuming the same output with the low-effort "
                                   "instruction (reasoning_loop_recovery)", flush=True)
                             continue
-                        if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
-                                and not answered and not wrap and not opens and parser.state == "reasoning"
+                        if (self.reasoning_close_retry and (thinking or getattr(parser, "stray_open", 0))
+                                and finish == "stop" and not close_retried and not answered and not wrap and not opens
+                                and parser.state == "reasoning" and not getattr(parser, "pending", None)
                                 and parser.buf != parser.think_end  # #537: not after a held </think>, the end
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
-                            # #1053: the model wrote its reasoning and stopped before </think>: the client would get
-                            # an empty answer.  Close the thinking once and let it answer.
+                            # #1053: the model wrote its reasoning and stopped before </think>: close once and answer.
                             close_retried = True
-                            extra = self.tok.encode(closed_with(REASONING_CLOSE, parser.think_end,
-                                                                compact=self.compact_think), parse_special=True)
+                            close_text = build_wrap_text(
+                                self.call_format, parser, force, tail, wrap=False, close_only=True,
+                                compact_think=self.compact_think, grammar_spec=grammar_spec,
+                                is_tool_grammar=is_tool_grammar, closed_with_fn=closed_with,
+                            )
+                            extra = self.tok.encode(close_text, parse_special=True)
                             if max_new - n - len(extra) >= 1:
+                                force = None
+                                record_loop_action_telemetry(loop_guard.telemetry, "close_retries")
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
-                                for t in extra:
-                                    n += 1
-                                    raw_ids.append(t)
-                                    thinking_n += parser.state in ("reasoning", "rcall")
-                                    evs = cut(parser.feed(detok.push(t)))
-                                    self._note(n, evs, st, rate)
-                                    for ev in evs:
-                                        yield "event", ev
+                                n, thinking_n, bridge_evs = feed_bridge_tokens(
+                                    extra, parser=parser, detok=detok, cut=cut, note_fn=self._note,
+                                    raw_ids=raw_ids, n=n, thinking_n=thinking_n, st=st, rate=rate,
+                                    loop_guard=loop_guard, closing_reasoning=True,
+                                )
+                                for ev in bridge_evs:
+                                    yield "event", ev
+                                pending_reasoning_hit = None
+                                if stops is not None and stops.hit is not None:
+                                    finish = "stop"
+                                    break
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
@@ -19631,7 +19621,7 @@ class Service:
                                 and degenerate_loop is None and n < max_new):
                             drain_align_retries += 1
                             wrap_pending = True
-                            wrap_pending_meta = (loop_wrap_score, loop_wrap_period, wrap_reason)
+                            wrap_pending_meta = (loop_wrap_score, loop_wrap_period, wrap_reason, loop_wrap_hit)
                             prompt = prompt + seg
                             continue
                         if (hold.armed and not hold.calls and finish == "stop" and not (wrap or opens)
@@ -19669,18 +19659,24 @@ class Service:
                                           flush=True)
                                     max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
                                     prompt = prompt + seg + extra
+                                    if forced_text:
+                                        forced_ids = self.tok.encode(forced_text, parse_special=True)
+                                        pen_from_idx = len(prompt) - min(len(extra), len(forced_ids))
+                                    else:
+                                        pen_from_idx = len(prompt)
                                     parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
                                                              deferred=deferred or self.undeclared_tool_calls == "call",
                                                              call_format=self.call_format,
                                                              compact_think=self.compact_think,
-                                                             plain_content=bool(grammar_spec and not is_tool_grammar))
+                                                             plain_content=bool(grammar_spec and not is_tool_grammar),
+                                                             think_end_id=parser_think_end_id)
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
-                                    if loop_guard is not None:
-                                        loop_guard.reset()
-                                        last_unread = 0
-                                        was_post_call_lookahead = False
+                                    loop_guard.reset()
+                                    pending_reasoning_hit = None
+                                    last_unread = 0
+                                    was_post_call_lookahead = False
                                     if forced_text:     # a forced call (tool_choice): its opening again, read as
                                         for ev in cut(parser.feed(forced_text)):     # if the model had written it
                                             yield "event", ev
@@ -19693,57 +19689,31 @@ class Service:
                             continue
                         if not (wrap or opens) or cancel.is_set():
                             break
-                        # #123: the thinking reached its budget or the loop check asked it to wrap. Close it the way the
-                        # model would (a short wrap-up and </think>): the next pass's prompt is this one plus what
-                        # was generated plus the wrap-up, so the engine continues from the prefix it already holds.
-                        # A forced call (tool_choice) is opened the same way: after the wrap-up, or where the
-                        # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
-                            if self.call_format == "inkling":
-                                # #273: Inkling 2's thinking is a block of its own.  End it as the model does and open
-                                # the next one, whose kind (text, or a call's tool name) the model writes; a forced
-                                # call's opening starts with that INK_MSG itself.  Under constrained decoding, open the
-                                # text block directly so Pass 2 starts immediately in "text" state with active grammar.
-                                if grammar_spec is not None and not is_tool_grammar and not force:
-                                    text = REASONING_WRAP_UP.partition("\n" + THINK_END)[0] + INK_END + INK_TEXT_OPEN
-                                else:
-                                    text = (REASONING_WRAP_UP.partition("\n" + THINK_END)[0] + INK_END
-                                            + (force or INK_MSG))
-                            else:
-                                text = closed_with(REASONING_WRAP_UP, parser.think_end,
-                                                   compact=self.compact_think) + (force or "")
-                        elif self.call_format == "inkling":     # a block of its own: no blank line before it
-                            text = force
-                        else:
-                            text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
+                        text = build_wrap_text(
+                            self.call_format, parser, force, tail, wrap=wrap, compact_think=self.compact_think,
+                            grammar_spec=grammar_spec, is_tool_grammar=is_tool_grammar, closed_with_fn=closed_with,
+                        )
                         force = None
                         extra = self.tok.encode(text, parse_special=True)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
-                            if loop_wrap_score is not None:
-                                recovery_count += 1
-                                self._record_reasoning_recovery(st, trace, recovery_count, repeat_coverage,
-                                                                hesitation_score=loop_wrap_score)
-                                period_msg = f", token_period={loop_wrap_period}" if loop_wrap_period is not None else ""
-                                print(f"[strata] reasoning loop detected at {n} tokens "
-                                      f"(ngram={repeat_coverage:.3f}, hesitation={loop_wrap_score:.3f}{period_msg}): "
-                                      "wrapping up thinking (reasoning_loop_recovery: \"wrap\")", flush=True)
-                            elif wrap_reason:
-                                print(f"[strata] thinking {wrap_reason}: wrapping up the thinking", flush=True)
-                                wrap_reason = ""
-                            else:
-                                print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
-                                      flush=True)
-                        for t in extra:
-                            n += 1
-                            raw_ids.append(t)
-                            thinking_n += parser.state in ("reasoning", "rcall")
-                            evs = cut(parser.feed(detok.push(t)))
-                            self._note(n, evs, st, rate)
-                            for ev in evs:
-                                yield "event", ev
+                            recovery_count, wrap_reason = log_wrap_transition(
+                                self, st, trace, loop_guard, n=n, thought=thought, recovery_count=recovery_count,
+                                repeat_coverage=repeat_coverage, loop_wrap_score=loop_wrap_score,
+                                loop_wrap_period=loop_wrap_period, loop_wrap_hit=loop_wrap_hit,
+                                wrap_reason=wrap_reason,
+                            )
+                        n, thinking_n, bridge_evs = feed_bridge_tokens(
+                            extra, parser=parser, detok=detok, cut=cut, note_fn=self._note, raw_ids=raw_ids,
+                            n=n, thinking_n=thinking_n, st=st, rate=rate, loop_guard=loop_guard,
+                            closing_reasoning=wrap,
+                        )
+                        for ev in bridge_evs:
+                            yield "event", ev
+                        pending_reasoning_hit = None
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
@@ -19754,18 +19724,11 @@ class Service:
                         pending_opening.clear()
                     if cancel.is_set():
                         finish = "cancel"
-                    elif degenerate_loop is not None:
-                        print(f"[strata] degenerate loop guard triggered ({degenerate_loop}) at {n} tokens: "
-                              "ended as \"length\" (STRATA_DEGENERATE_LOOP_GUARD=0 turns this off)", flush=True)
-                    elif looped:
-                        print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
-                              f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
-                              "strata-<model>.json; remove it to turn this off)", flush=True)
-                    elif repeated:
-                        print(f"[strata] the reply repeated one token ({self.tok.decode([run_tok])!r}) "
-                              f"{run_len} times in a row: ended as \"length\" (repeat_stop_tokens in "
-                              "strata-<model>.json; 0 turns this off). If a new request with a short prompt does the "
-                              "same, restart the server and report it (#606)", flush=True)
+                    elif abort_hit is not None:
+                        act = "stop" if looped else "abort"
+                        print(format_loop_hit_log(
+                            abort_hit, n, action=act, tok=self.tok, run_tok=loop_guard.run_tok,
+                        ), flush=True)
                 except GpuBusy:
                     # #3040 (PR #5044's approach): a batch engine can use up its BGEN retries before it has admitted this
                     # request.  The monitor keeps an error row, but it is not a completed generation: no prompt tokens
@@ -19830,6 +19793,7 @@ class Service:
                                 t["drafts_accepted"] += last.get("drafts_accepted") or 0
                                 if degenerate_loop is not None:
                                     t["degenerate_loop_aborts"] = t.get("degenerate_loop_aborts", 0) + 1
+                                merge_service_loop_telemetry(t, loop_guard.telemetry)
                                 ft0 = st.get("first_token")             # this request's own (#465: one per request)
                                 self.latencies.observe(ft0 - started if ft0 else None, n,
                                                        (last.get("decode_ms") or 0.0) / 1000, time.time() - started)
@@ -19921,6 +19885,7 @@ class Service:
             finish = "error"
             raise
         finally:
+            set_pen_from_orig_len(cancel, None)
             with self.status_lock:
                 if real_counted:
                     self.real_requests_pending = max(0, self.real_requests_pending - 1)
@@ -19957,38 +19922,9 @@ class Service:
         for ev in hold.release():                   # no retry (or its reply): the held text goes out as it is
             yield "event", ev
         hold.armed = False
-        if parser.rescued or parser.refused:
-            self.totals["tool_calls_from_reasoning"] = self.totals.get("tool_calls_from_reasoning", 0) + parser.rescued
-            print(f"[strata] tool calls inside the thinking: {parser.rescued} read as calls, {parser.refused} kept as "
-                  f"reasoning (quoted, or the turn did not end on a stop)", flush=True)
-        if getattr(parser, "stray_think", 0):
-            # #4077: the model wrote a closing think tag while thinking; the reasoning after it was sent as the answer
-            self.totals["stray_think_closers"] = self.totals.get("stray_think_closers", 0) + parser.stray_think
-            print(f"[strata] {parser.stray_think} extra closing think tag(s) in the answer were dropped (the model wrote one "
-                  "while thinking, so the rest of its reasoning went out as the answer; a call after it still counts)", flush=True)
-        if getattr(parser, "notes", None):
-            self.totals["tool_args_repaired"] = self.totals.get("tool_args_repaired", 0) + len(parser.notes)
-            print(f"[strata] {len(parser.notes)} tool call argument(s) repaired: {'; '.join(sorted(set(parser.notes)))}", flush=True)
-        rejected = []
-        if parser.unread:
-            named = getattr(parser, "unread_names", None)
-            print(f"[strata] {parser.unread} <tool_call> block(s) in the answer did not read as a call of a declared "
-                  "tool and went back as text (a name the request did not declare, or a form the template does "
-                  "not use)" + (f"; the names the model wrote: {', '.join(named)}" if named else "")
-                  + "; the response carries them as strata_rejected_tool_calls, /metrics counts them", flush=True)
-            with self.status_lock:
-                self.totals["tool_calls_unread"] = self.totals.get("tool_calls_unread", 0) + parser.unread
-            # #3796: the same names for the client (a machine-readable marker next to the text, which stays as the model wrote it)
-            # #5904 / #5933 / #4622: plus the declared tool the name comes closest to, as a hint for the client or the
-            # model's next turn.  Only a hint: the call is not run under that name (a guessed tool is a safety risk;
-            # "undeclared_tool_calls": "call" stays the only way to run an undeclared call)
-            rejected = []
-            for nm in named or []:
-                entry = {"name": nm, "reason": "undeclared"}
-                near = closest_declared(nm, declared)
-                if near:
-                    entry["closest_declared"] = near
-                rejected.append(entry)
+        rejected = record_parser_finish_totals(
+            self.totals, parser, declared=declared, closest_declared_fn=closest_declared, status_lock=self.status_lock,
+        )
         if stops is not None and stops.hit is None and stops.held:
             # the held tail was not a stop string after all
             for ev in hold.push([Event("content", stops.flush())]):

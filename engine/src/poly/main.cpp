@@ -35,6 +35,7 @@
 #include "grammar.hpp"
 #include "sampler.hpp"
 #include "think_budget.hpp"
+#include "think_budget_verify.hpp"
 #include "guesses.hpp"
 #include "host_ram_guard_policy.hpp"
 #include "suffix_tree.hpp"
@@ -2199,12 +2200,17 @@ struct Session {
                                     const int idx = off + j;
                                     if (idx < bt - 1) {
                                         if (use_leviathan) {
-                                            const float* lg = engine.logits_of(j);
-                                            picked_from = lg;
                                             int32_t tok_out = 0;
-                                            const bool acc = sampler.verify_leviathan(
-                                                lg, engine.n_vocab(), s, history, rng, w[idx + 1], nullptr, nullptr, 0,
-                                                tok_out, grammar ? grammar->next_bitmask() : nullptr);
+                                            const bool acc = strata::poly::verify_leviathan_with_think_budget(
+                                                think_budget, s, w[idx + 1], tok_out,
+                                                [&](const Sampling& s_eff, int32_t& out) {
+                                                    const float* lg = engine.logits_of(j);
+                                                    picked_from = lg;
+                                                    return sampler.verify_leviathan(
+                                                        lg, engine.n_vocab(), s_eff, history, rng, w[idx + 1],
+                                                        nullptr, nullptr, 0, out,
+                                                        grammar ? grammar->next_bitmask() : nullptr);
+                                                });
                                             next_t = tok_out;
                                             if (grammar) grammar->accept(next_t);
                                             if (think_budget) think_budget->observe(next_t);
@@ -2330,12 +2336,17 @@ struct Session {
                                     const int idx = off + j;
                                     if (idx < bt - 1) {
                                         if (use_leviathan) {
-                                            const float* lg = engine.logits_of(j);
-                                            picked_from = lg;
                                             int32_t tok_out = 0;
-                                            const bool acc = sampler.verify_leviathan(
-                                                lg, engine.n_vocab(), s, history, rng, w[idx + 1], nullptr, nullptr, 0,
-                                                tok_out, grammar ? grammar->next_bitmask() : nullptr);
+                                            const bool acc = strata::poly::verify_leviathan_with_think_budget(
+                                                think_budget, s, w[idx + 1], tok_out,
+                                                [&](const Sampling& s_eff, int32_t& out) {
+                                                    const float* lg = engine.logits_of(j);
+                                                    picked_from = lg;
+                                                    return sampler.verify_leviathan(
+                                                        lg, engine.n_vocab(), s_eff, history, rng, w[idx + 1],
+                                                        nullptr, nullptr, 0, out,
+                                                        grammar ? grammar->next_bitmask() : nullptr);
+                                                });
                                             next_t = tok_out;
                                             if (grammar) grammar->accept(next_t);
                                             if (think_budget) think_budget->observe(next_t);
@@ -3198,18 +3209,18 @@ struct Session {
                         const int32_t* q_ids = have_df2_q ? (dctx.q_ids + j * dctx.top_k) : nullptr;
                         const float* q_p = have_df2_q ? (dctx.q_p + j * dctx.top_k) : nullptr;
                         const int q_n = have_df2_q ? dctx.top_k : 0;
-                        const int32_t* gmask = grammar ? grammar->next_bitmask() : nullptr;
                         int32_t tok_out = 0;
-                        bool acc = false;
-                        if (engine.topk_of(j)) {
-                            acc = verify_leviathan_row(sampler, engine, j, s, history, rng, draft_tok, q_ids, q_p,
-                                                       q_n, tok_out, gmask);
-                        } else {
-                            const float* lg = engine.logits_of(j);
-                            picked_from = lg;
-                            acc = sampler.verify_leviathan(lg, engine.n_vocab(), s, history, rng, draft_tok, q_ids,
-                                                           q_p, q_n, tok_out, gmask);
-                        }
+                        const bool acc = strata::poly::verify_leviathan_with_think_budget(
+                            think_budget, s, draft_tok, tok_out, [&](const Sampling& s_eff, int32_t& out) {
+                                const int32_t* gmask = grammar ? grammar->next_bitmask() : nullptr;
+                                if (engine.topk_of(j))
+                                    return verify_leviathan_row(sampler, engine, j, s_eff, history, rng, draft_tok,
+                                                                q_ids, q_p, q_n, out, gmask);
+                                const float* lg = engine.logits_of(j);
+                                picked_from = lg;
+                                return sampler.verify_leviathan(lg, engine.n_vocab(), s_eff, history, rng, draft_tok,
+                                                                q_ids, q_p, q_n, out, gmask);
+                            });
                         t = tok_out;
                         if (grammar) grammar->accept(t);
                         if (think_budget) think_budget->observe(t);
@@ -5771,6 +5782,14 @@ int serve(Session& ss) {
                     std::fflush(stdout);
                     maybe_emit_cache();
                     return true;
+                } catch (const strata::poly::SnapOverflowError& e) {
+                    flush_solo_df2_decode_window(true);
+                    std::fprintf(stderr, "strata-poly: batch-df2: %s; slot %zu starts again\n", e.what(), b);
+                    engine.abandon_pending();
+                    end_slot(b);
+                    std::fflush(stdout);
+                    maybe_emit_cache();
+                    return true;
                 } catch (const std::exception& e) {
                     flush_solo_df2_decode_window(true);
                     if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
@@ -5933,9 +5952,12 @@ int serve(Session& ss) {
                         int32_t t = 0;
                         bool accepted = false;
                         if (lev && j < nd) {
-                            const int32_t* mask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
-                            accepted = verify_leviathan_row(sp, engine, r0 + j, sl.s, sl.held, sl.rng, dr[j], nullptr,
-                                                            nullptr, 0, t, mask);
+                            accepted = strata::poly::verify_leviathan_with_think_budget(
+                                sl.think_budget.get(), sl.s, dr[j], t, [&](const Sampling& s_eff, int32_t& out) {
+                                    return verify_leviathan_row(sp, engine, r0 + j, s_eff, sl.held, sl.rng, dr[j],
+                                                                nullptr, nullptr, 0, out,
+                                                                sl.grammar ? sl.grammar->next_bitmask() : nullptr);
+                                });
                             if (sl.grammar) sl.grammar->accept(t);
                             if (sl.think_budget) sl.think_budget->observe(t);
                         } else {
@@ -6669,10 +6691,13 @@ int serve(Session& ss) {
                             const bool have_draft = (k < eff_w);
                             bool matched = false;
                             if (lev && have_draft) {
-                                const int32_t* m = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
-                                matched = verify_leviathan_row(sp, engine, row0 + k, sl.s, sl.held, sl.rng,
-                                                               b_toks[(size_t) (row0 + k + 1)], nullptr, nullptr, 0, t,
-                                                               m);
+                                const int32_t dtok = b_toks[(size_t) (row0 + k + 1)];
+                                matched = strata::poly::verify_leviathan_with_think_budget(
+                                    sl.think_budget.get(), sl.s, dtok, t, [&](const Sampling& s_eff, int32_t& out) {
+                                        return verify_leviathan_row(sp, engine, row0 + k, s_eff, sl.held, sl.rng, dtok,
+                                                                    nullptr, nullptr, 0, out,
+                                                                    sl.grammar ? sl.grammar->next_bitmask() : nullptr);
+                                    });
                                 if (sl.grammar) sl.grammar->accept(t);
                                 if (sl.think_budget) sl.think_budget->observe(t);
                             } else {
@@ -7867,22 +7892,14 @@ int serve(Session& ss) {
                             }
                             int32_t t = 0;
                             int match_v = -1;
-                            int32_t forced = -1;
-                            if (sl.think_budget && sl.think_budget->next_forced_token(forced)) {
-                                t = forced;
-                                if (sl.grammar) sl.grammar->accept(t);
-                                sl.think_budget->observe(t);
-                                for (int m = 0; m < n_sibs; ++m) {
-                                    if (sib_toks[m] == t) {
-                                        match_v = child_nodes[m];
-                                        break;
-                                    }
-                                }
-                            } else if (n_sibs > 0 && sl.s.temperature > 0.f && !on_card) {
-                                const int32_t* mask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
-                                const int acc_idx = verify_leviathan_siblings_row(
-                                    sp, engine, off + u, sl.s, sl.held, sl.rng,
-                                    sib_toks, sib_props, n_sibs, t, mask);
+                            if (n_sibs > 0 && sl.s.temperature > 0.f && !on_card) {
+                                const int acc_idx = strata::poly::verify_leviathan_siblings_with_think_budget(
+                                    sl.think_budget.get(), sl.s, sib_toks, n_sibs, t,
+                                    [&](const Sampling& s_eff, int32_t& out) {
+                                        return verify_leviathan_siblings_row(
+                                            sp, engine, off + u, s_eff, sl.held, sl.rng, sib_toks, sib_props, n_sibs,
+                                            out, sl.grammar ? sl.grammar->next_bitmask() : nullptr);
+                                    });
                                 if (sl.grammar) sl.grammar->accept(t);
                                 if (sl.think_budget) sl.think_budget->observe(t);
                                 if (acc_idx >= 0 && acc_idx < n_sibs) match_v = child_nodes[acc_idx];
@@ -7957,7 +7974,6 @@ int serve(Session& ss) {
                             int32_t t = 0;
                             bool accepted = false;
                             if (lev) {
-                                const int32_t* mask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
                                 const bool have_q = bctx_ptr && bctx_ptr->valid && ek >= 0 &&
                                                     ek < bctx_ptr->n_reqs &&
                                                     std::isfinite(bctx_ptr->draw_temp[ek]) &&
@@ -7970,8 +7986,12 @@ int serve(Session& ss) {
                                 const int32_t* q_ids = have_q ? (bctx_ptr->q_ids + q_off) : nullptr;
                                 const float* q_p = have_q ? (bctx_ptr->q_p + q_off) : nullptr;
                                 const int q_n = have_q ? bctx_ptr->top_k : 0;
-                                accepted = verify_leviathan_row(sp, engine, off + j, sl.s, sl.held, sl.rng, dtok,
-                                                                q_ids, q_p, q_n, t, mask);
+                                accepted = strata::poly::verify_leviathan_with_think_budget(
+                                    sl.think_budget.get(), sl.s, dtok, t, [&](const Sampling& s_eff, int32_t& out) {
+                                        return verify_leviathan_row(sp, engine, off + j, s_eff, sl.held, sl.rng, dtok,
+                                                                    q_ids, q_p, q_n, out,
+                                                                    sl.grammar ? sl.grammar->next_bitmask() : nullptr);
+                                    });
                                 if (sl.grammar) sl.grammar->accept(t);
                                 if (sl.think_budget) sl.think_budget->observe(t);
                             } else {
@@ -8136,9 +8156,12 @@ int serve(Session& ss) {
                 int32_t t = 0;
                 bool accepted = false;
                 if (lev) {
-                    const int32_t* mask1 = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
-                    accepted = verify_leviathan_row(sp, engine, row_of[(size_t) i], sl.s, sl.held, sl.rng,
-                                                    guess[(size_t) i], nullptr, nullptr, 0, t, mask1);
+                    accepted = strata::poly::verify_leviathan_with_think_budget(
+                        sl.think_budget.get(), sl.s, guess[(size_t) i], t, [&](const Sampling& s_eff, int32_t& out) {
+                            return verify_leviathan_row(sp, engine, row_of[(size_t) i], s_eff, sl.held, sl.rng,
+                                                        guess[(size_t) i], nullptr, nullptr, 0, out,
+                                                        sl.grammar ? sl.grammar->next_bitmask() : nullptr);
+                        });
                     if (sl.grammar) sl.grammar->accept(t);
                     if (sl.think_budget) sl.think_budget->observe(t);
                 } else {
@@ -8248,7 +8271,7 @@ int serve(Session& ss) {
             } catch (const std::exception& e) {
                 if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                 flush_batch_decode_window(true);
-                if (paged_error(e)) {
+                if (paged_error(e) || dynamic_cast<const strata::poly::SnapOverflowError*>(&e) != nullptr) {
                     // The step's tokens are out; its sequences are in no known state: they start again.
                     std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu sequences start again\n", e.what(),
                                  which.size());
@@ -9587,11 +9610,12 @@ int serve(Session& ss) {
         req_is_bg = false;
         current_req_id.clear();
         std::string req_pos3d_spec;
+        int64_t req_pen_from = -1;
         strata::poly::Decision decision;
         if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
                        img_keys, req_cvec, extra_marks, gen_gram, gen_think_cfg, decision, engine.n_vocab(),
                        &bin_ids, &req_co_wait, &req_no_preempt, &current_req_id, &req_commit_end, &req_is_bg,
-                       &req_pos3d_spec, &req_ul_wave) ||
+                       &req_pos3d_spec, &req_ul_wave, &req_pen_from) ||
             ((decision.cache || decision.stable) && (!decision_kv || decision.ids.empty() || req_ephemeral ||
                                 (decision.stable && turn_at != prefix_at) ||
                                 prefix_at < 16 || prefix_at >= (int64_t) ids.size() ||
@@ -9603,6 +9627,9 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
+        // Prompt tokens [0, penalty_from) are excluded from penalties; continuation legs pass pen_from=<orig_len>.
+        s.penalty_from =
+            (req_pen_from >= 0) ? std::min<size_t>(static_cast<size_t>(req_pen_from), ids.size()) : ids.size();
         if (trace_step && current_req_id.empty()) {
             current_req_id = "req-" + std::to_string(++trace_req_seq);
         }
@@ -11471,8 +11498,10 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
     if (ss.trace_events) emit_dispatch_summary(ss.engine, 0);
     const strata::poly::TraceReqMeta once_meta{
         (ss.trace_events || ss.slow_step_ms > 0.0) ? "req-1" : "", 0.0, 0.0};
+    Sampling s_eff = s;
+    s_eff.penalty_from = ids.size();
     const Session::Result r = ss.generate(
-        ids, pictures, pad, -1, max_new, s, stop,
+        ids, pictures, pad, -1, max_new, s_eff, stop,
         [&](int32_t t) {
             if (top_probs > 0) print_top(ss.picked_from, ss.engine.n_vocab(), top_probs);
             out += (out.empty() ? "" : ",") + std::to_string(t);

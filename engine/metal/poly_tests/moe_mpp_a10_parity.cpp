@@ -668,7 +668,7 @@ int test_policy_and_zero_vram(g::Stream s) {
 
         md::set_hw_topo_override_for_test(&ultra_256g);
         md::set_metal_autotune_override_for_test(1);
-        expect(md::moe_gu_f16_k256_flag_on(), "apple10-ultra-96g+ autotune=1 must enable K256 flag");
+        expect(!md::moe_gu_f16_k256_flag_on(), "apple10-ultra-96g+ autotune=1 must keep K256 flag OFF by default");
         md::set_metal_autotune_override_for_test(0);
         expect(!md::moe_gu_f16_k256_flag_on(), "apple10-ultra-96g+ autotune=0 must roll K256 flag back to OFF");
         expect(!p::metal_moe_gu_f16_k256_enabled(), "apple10-ultra-96g+ autotune=0 must disable K256");

@@ -649,6 +649,170 @@ class TestCheckPolyArch(unittest.TestCase):
             human = cpa.format_human_report(res)
             self.assertIn("[WARN] git merge-base main HEAD failed", human)
 
+    def test_check5e_banned_default_on_toggles_guard(self) -> None:
+        # Live repo Check 5 passes with both guarded defaults disabled.
+        live_c5 = cpa.check_hygiene_regressions(REPO_ROOT)
+        self.assertEqual(live_c5["status"], "PASS", live_c5)
+        self.assertEqual(live_c5["banned_default_toggle_violations"], [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            _init_synth_repo(root)
+
+            # Safe defaults, comments, equality comparisons, and explicit env overrides MUST PASS.
+            _write(
+                root,
+                "engine/metal/src/poly/hw_topo.cpp",
+                (
+                    "// d.moe_gu_f16_k256 = true;\n"
+                    "/* d.moe_gu_f16_k256 = true; */\n"
+                    "void f(MetalTierDefaults& d) {\n"
+                    "    d.moe_gu_f16_k256 = false;\n"
+                    "    if (d.moe_gu_f16_k256 == true) {}\n"
+                    '    if (std::getenv("STRATA_METAL_MOE_GU_F16_K256")) d.moe_gu_f16_k256 = true;\n'
+                    "}\n"
+                ),
+            )
+            _write(
+                root,
+                "engine/src/poly/cuda_hw_topo.hpp",
+                (
+                    "#pragma once\n"
+                    "// d.solo_leviathan_dcut = true;\n"
+                    "/*\n d.solo_leviathan_dcut = true;\n*/\n"
+                    "inline void g(CudaTierDefaults& d) {\n"
+                    "    d.solo_leviathan_dcut = false;\n"
+                    "    if (d.solo_leviathan_dcut == true) {}\n"
+                    "}\n"
+                ),
+            )
+            res_ok = cpa.run_all_checks(root, base_ref="main")
+            self.assertEqual(res_ok["checks"]["hygiene_and_regressions"]["status"], "PASS", res_ok)
+
+            # Flipping d.moe_gu_f16_k256 = true; MUST FAIL with actionable error.
+            _write(
+                root,
+                "engine/metal/src/poly/hw_topo.cpp",
+                "void f(MetalTierDefaults& d) {\n    d.moe_gu_f16_k256 = true;\n}\n",
+            )
+            res_m = cpa.run_all_checks(root, base_ref="main")
+            c5_m = res_m["checks"]["hygiene_and_regressions"]
+            self.assertEqual(c5_m["status"], "FAIL", c5_m)
+            self.assertEqual(len(c5_m["banned_default_toggle_violations"]), 1)
+            self.assertIn("moe_gu_f16_k256", c5_m["banned_default_toggle_violations"][0])
+            self.assertIn("hw_topo.cpp:2", c5_m["banned_default_toggle_violations"][0])
+
+            # Empty exemption tag (no evidence) MUST still FAIL; signed-off tag MUST PASS.
+            _write(
+                root,
+                "engine/metal/src/poly/hw_topo.cpp",
+                "void f(MetalTierDefaults& d) {\n"
+                "    d.moe_gu_f16_k256 = true;  // arch-guard-exempt(default-toggle):\n"
+                "}\n",
+            )
+            self.assertEqual(
+                cpa.run_all_checks(root, base_ref="main")["checks"]["hygiene_and_regressions"]["status"],
+                "FAIL",
+            )
+            _write(
+                root,
+                "engine/metal/src/poly/hw_topo.cpp",
+                "void f(MetalTierDefaults& d) {\n"
+                "    d.moe_gu_f16_k256 = true;  // arch-guard-exempt(default-toggle): PR#9999 quality-verified\n"
+                "}\n",
+            )
+            self.assertEqual(
+                cpa.run_all_checks(root, base_ref="main")["checks"]["hygiene_and_regressions"]["status"],
+                "PASS",
+            )
+
+            # Flipping d.solo_leviathan_dcut = true (including multiline) MUST FAIL.
+            _write(
+                root,
+                "engine/src/poly/cuda_hw_topo.hpp",
+                "#pragma once\ninline void g(CudaTierDefaults& d) {\n    d.solo_leviathan_dcut =\n        true;\n}\n",
+            )
+            res_c = cpa.run_all_checks(root, base_ref="main")
+            c5_c = res_c["checks"]["hygiene_and_regressions"]
+            self.assertEqual(c5_c["status"], "FAIL", c5_c)
+            self.assertEqual(len(c5_c["banned_default_toggle_violations"]), 1)
+            self.assertIn("solo_leviathan_dcut", c5_c["banned_default_toggle_violations"][0])
+            self.assertIn("cuda_hw_topo.hpp:3", c5_c["banned_default_toggle_violations"][0])
+
+            # Hardening against non-literal / compound / initializer / method-return bypasses:
+            _write(root, "engine/metal/src/poly/hw_topo.cpp", "void f(MetalTierDefaults& d) { d.moe_gu_f16_k256 = 0; }\n")
+            _write(root, "engine/src/poly/cuda_hw_topo.hpp", "#pragma once\nstruct C { bool solo_leviathan_dcut = false; };\n")
+            _write(root, "engine/metal/src/poly/hw_topo.hpp", "#pragma once\nstruct M { bool moe_gu_f16_k256 = false; };\n")
+            _write(root, "engine/src/poly/muse_glimmer.cpp", "bool MuseGlimmer::default_solo_leviathan_dcut() const noexcept { return false; }\n")
+            self.assertEqual(
+                cpa.run_all_checks(root, base_ref="main")["checks"]["hygiene_and_regressions"]["status"],
+                "PASS",
+            )
+
+            # 1) hw_topo.hpp struct member default initializer (= true / = 1 / {true}) MUST FAIL.
+            for bad_hdr in (
+                "#pragma once\nstruct M { bool moe_gu_f16_k256 = true; };\n",
+                "#pragma once\nstruct M { bool moe_gu_f16_k256 = 1; };\n",
+                "#pragma once\nstruct M { bool moe_gu_f16_k256{true}; };\n",
+            ):
+                with self.subTest(bad_hdr=bad_hdr.strip()):
+                    _write(root, "engine/metal/src/poly/hw_topo.hpp", bad_hdr)
+                    c5 = cpa.run_all_checks(root, base_ref="main")["checks"]["hygiene_and_regressions"]
+                    self.assertEqual(c5["status"], "FAIL", c5)
+                    self.assertTrue(c5["banned_default_toggle_violations"])
+            _write(root, "engine/metal/src/poly/hw_topo.hpp", "#pragma once\nstruct M { bool moe_gu_f16_k256 = false; };\n")
+
+            # 2) Expression / parenthesized / compound assignments MUST FAIL.
+            for bad_expr in (
+                "void f(MetalTierDefaults& d) { d.moe_gu_f16_k256 = !ctx.dump; }\n",
+                "void f(MetalTierDefaults& d) { d.moe_gu_f16_k256 = (true); }\n",
+                "void f(MetalTierDefaults& d) { d.moe_gu_f16_k256 = 1; }\n",
+                "void f(MetalTierDefaults& d) { d.moe_gu_f16_k256 |= true; }\n",
+                "void f(MetalTierDefaults& d) { d.moe_gu_f16_k256 ^= 1; }\n",
+                "void f(MetalTierDefaults& d) { d.moe_gu_f16_k256 = ultra_96g; }\n",
+            ):
+                with self.subTest(bad_expr=bad_expr.strip()):
+                    _write(root, "engine/metal/src/poly/hw_topo.cpp", bad_expr)
+                    c5 = cpa.run_all_checks(root, base_ref="main")["checks"]["hygiene_and_regressions"]
+                    self.assertEqual(c5["status"], "FAIL", c5)
+                    self.assertTrue(c5["banned_default_toggle_violations"])
+            _write(root, "engine/metal/src/poly/hw_topo.cpp", "void f(MetalTierDefaults& d) { d.moe_gu_f16_k256 = false; }\n")
+
+            # 3) cuda_hw_topo.hpp expression RHS (= !ctx.is_muse_glimmer) MUST FAIL.
+            _write(
+                root,
+                "engine/src/poly/cuda_hw_topo.hpp",
+                "#pragma once\ninline void g(CudaTierDefaults& d) { d.solo_leviathan_dcut = !ctx.is_muse_glimmer; }\n",
+            )
+            c5_expr = cpa.run_all_checks(root, base_ref="main")["checks"]["hygiene_and_regressions"]
+            self.assertEqual(c5_expr["status"], "FAIL", c5_expr)
+            self.assertIn("solo_leviathan_dcut", c5_expr["banned_default_toggle_violations"][0])
+            _write(root, "engine/src/poly/cuda_hw_topo.hpp", "#pragma once\nstruct C { bool solo_leviathan_dcut = false; };\n")
+
+            # 4) muse_glimmer.cpp default_solo_leviathan_dcut() non-false return MUST FAIL; exempted PASSES.
+            for bad_ret in (
+                "bool MuseGlimmer::default_solo_leviathan_dcut() const noexcept { return true; }\n",
+                "bool MuseGlimmer::default_solo_leviathan_dcut() const noexcept { return !nvfp4_sm120_plan_active(); }\n",
+                "bool MuseGlimmer::default_solo_leviathan_dcut() const noexcept { return 1; }\n",
+            ):
+                with self.subTest(bad_ret=bad_ret.strip()):
+                    _write(root, "engine/src/poly/muse_glimmer.cpp", bad_ret)
+                    c5 = cpa.run_all_checks(root, base_ref="main")["checks"]["hygiene_and_regressions"]
+                    self.assertEqual(c5["status"], "FAIL", c5)
+                    self.assertIn("default_solo_leviathan_dcut", c5["banned_default_toggle_violations"][0])
+            _write(
+                root,
+                "engine/src/poly/muse_glimmer.cpp",
+                "bool MuseGlimmer::default_solo_leviathan_dcut() const noexcept {\n"
+                "    return true;  // arch-guard-exempt(default-toggle): PR#9999 quality-verified\n"
+                "}\n",
+            )
+            self.assertEqual(
+                cpa.run_all_checks(root, base_ref="main")["checks"]["hygiene_and_regressions"]["status"],
+                "PASS",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

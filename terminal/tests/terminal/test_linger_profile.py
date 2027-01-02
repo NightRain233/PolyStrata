@@ -345,7 +345,8 @@ class TestInspectModelGguf(unittest.TestCase):
             self.assertTrue(info_s2_promoted["nvfp4_kv_supported"])
             plan_from_s2 = LP.plan_linger_profile(info_s2_promoted, _apple_host("Apple M4", 16, 10))
             self.assertEqual(_flag_value(plan_from_s2["strata_profile"]["args"], "--model"), str(s1))
-            self.assertEqual(plan_from_s2["strata_profile"]["kv"], "nvfp4")
+            # IQ3_XXS is <4-bit (bit3): compound precision guard upgrades auto nvfp4 -> q8_0
+            self.assertEqual(plan_from_s2["strata_profile"]["kv"], "q8_0")
 
             # Standalone --ple-gguf replaces missing tail shard 3 of 3 cleanly
             s3_with_extra.unlink()
@@ -587,9 +588,13 @@ class TestWhitelistAndFallbackMatrix(unittest.TestCase):
                           sp1["radix_prefix"], sp1["draft_vocab"], sp1["conversation_cache_disk_mib"],
                           sp1["park_checkpoints"], sp1["lossless"], sp1["metal_memory"],
                           sp1["vram_reserve_mib"], sp1["batch_mtp"], sp1["dflash2_concurrent"]),
-                         (24576, 24576, 2, "nvfp4", False, "fp16", "direct", 256, 512, 512, 1024, True, True, True,
+                         (24576, 24576, 2, "q8_0", False, "bf16", "direct", 256, 512, 512, 1024, True, True, True,
                           512, 2, True, "balanced", None, "auto", False))
         self.assertEqual(p1["env"], {})
+        # 4-bit Qwen4 retains native --kv nvfp4 while using --snap-dtype bf16
+        q4_bit4 = {**q4, "path": "/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"}
+        p1_4bit = LP.plan_linger_profile(q4_bit4, _apple_host("Apple M4", 16, 10), mode="linger")
+        self.assertEqual((p1_4bit["strata_profile"]["kv"], p1_4bit["strata_profile"]["snap_dtype"]), ("nvfp4", "bf16"))
 
         # 2. apple10-m5-16g
         p2 = LP.plan_linger_profile(q4, _apple_host("Apple M5", 16, 8), mode="linger")
@@ -606,7 +611,7 @@ class TestWhitelistAndFallbackMatrix(unittest.TestCase):
         self.assertEqual((sp3["context"], sp3["parallel"], sp3["kv"], sp3["conversation_cache_mib"],
                           sp3["shared_prefix_mib"], sp3["min_free_mib"], sp3["prompt_batch"], sp3["lossless"],
                           sp3["dflash2_concurrent"]),
-                         (32768, 2, "nvfp4", 1024, 512, 1536, 256, True, False))
+                         (32768, 2, "q8_0", 1024, 512, 1536, 256, True, False))
 
         # 4. apple10-pro-64g (Qwen4 + Muse)
         p4_q = LP.plan_linger_profile(q4, _apple_host("Apple M5 Pro", 64, 20), mode="linger")
@@ -652,10 +657,17 @@ class TestWhitelistAndFallbackMatrix(unittest.TestCase):
         self.assertEqual((sp6["context"], sp6["parallel"], sp6["kv"], sp6["kv_block_cache"],
                           sp6["ple_mode"], sp6["snap_dtype"], sp6["conversation_cache_mib"],
                           sp6["shared_prefix_mib"], sp6["metal_memory"], sp6["dflash2_concurrent"]),
-                         (32768, 2, "nvfp4", True, "direct", "fp16", 1024, 512, None, False))
+                         (32768, 2, "q8_0", True, "direct", "bf16", 1024, 512, None, False))
         self.assertIn("--kv-block-cache", sp6["args"])
         self.assertNotIn("--metal-optimize", sp6["args"])
         self.assertNotIn("--vram-reserve-mib", sp6["args"])
+        p6_4bit = LP.plan_linger_profile(
+            q4_bit4,
+            _cuda_host(plat="windows", gpu_name="NVIDIA GeForce RTX 5060", vram_gib=8, ram_gib=32,
+                       sm=(12, 0), sm_count=30, is_wddm=True),
+            mode="linger",
+        )
+        self.assertEqual((p6_4bit["strata_profile"]["kv"], p6_4bit["strata_profile"]["snap_dtype"]), ("nvfp4", "bf16"))
 
         # 7. sm89-16g-wddm-32g (Win RTX 4060 Ti 16G + 32G RAM)
         p7 = LP.plan_linger_profile(
@@ -696,7 +708,7 @@ class TestWhitelistAndFallbackMatrix(unittest.TestCase):
         self.assertEqual((p8p["strata_profile"]["context"], p8p["strata_profile"]["parallel"],
                           p8p["strata_profile"]["kv_block_cache"], p8p["strata_profile"]["ple_mode"],
                           p8p["strata_profile"]["snap_dtype"], p8p["strata_profile"]["dflash2_concurrent"]),
-                         (65536, 2, True, "direct", "fp16", False))
+                         (65536, 2, True, "direct", "bf16", False))
 
         # L3: 24 GiB RTX 4090 D headroom calibration: 21.5 GiB Qwen4 -> partial, 15.7 GiB Qwen4 & 18.0 GiB Muse -> resident
         h_4090d = _cuda_host(plat="linux", gpu_name="NVIDIA GeForce RTX 4090 D", vram_gib=24, ram_gib=64,

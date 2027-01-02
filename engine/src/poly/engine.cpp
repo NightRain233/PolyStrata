@@ -17139,6 +17139,7 @@ void Engine::reset() {
         }
         burst_n_ = 0;
         burst_ro_verify_ = false;
+        snap_ovf_guard_.clear();
         step_topk_ = false;
         eval_topk_ = false;
         topk_active_ = false;
@@ -26238,6 +26239,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
 #endif
     }
     if (!step_ro_verify_) flush_pending_arch_state();
+    snap_ovf_guard_.clear();
     on_before_step(seqs, n, is_multi || any_guess);
     struct StepTapAbortGuard {
         Engine& e;
@@ -27899,6 +27901,7 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
         return;
     }
     if (!kept) throw std::logic_error("keep_step: null kept counts");
+    check_step_snap_overflow_before_keep(kept);
     if (next_) {
         const size_t n_seq = step_seqs_.size();
         for (const Engine* e = this; e; e = e->next_.get()) {
@@ -28020,7 +28023,7 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
                 }
                 any_zero_copy_swapped = true;
             } else {
-                restore_snap(state_, step_snap_slot_ptr(slot), rec_dev_n_);
+                restore_snap_guarded(state_, step_snap_slot_ptr(slot), rec_dev_n_, slot);
             }
         }
         if (k < m) on_keep_truncate(pos_ + k, k, m);
@@ -33355,6 +33358,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
     }
     OnCard here(device_, split_);
     flush_pending_arch_state();
+    snap_ovf_guard_.clear();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));
 #endif
@@ -33605,7 +33609,7 @@ void Engine::keep(int n, const PolyCommitPath* path) {
         // did, and the state with them.
         const unsigned left = snap_tokens(win_) & ((1u << n) - 1u);   // the right tokens that left their state
         const int from = (int) std::bit_width(left);                  // the tokens the state at hand is after
-        restore_snap(state_, snap_ptr(snap_, size_t(std::popcount(left) - 1) * snap_stride_), rec_dev_n_);
+        restore_snap_guarded(state_, snap_ptr(snap_, size_t(std::popcount(left) - 1) * snap_stride_), rec_dev_n_, std::popcount(left) - 1);
         on_keep_truncate(pos_ + from, from, win_);
         if (from < n) {
             pos_ += from;
@@ -33801,7 +33805,7 @@ void Engine::burst_keep(int n) {
             if (!snap_ || snap_alloc_bytes_ < rec_dev_n_ * snap_elem_bytes()) {
                 throw std::logic_error("burst_keep: snap_ buffer too small for recurrent state restore");
             }
-            restore_snap(state_, snap_, rec_dev_n_);
+            restore_snap_guarded(state_, snap_, rec_dev_n_, 0);
         }
         if (!burst_extra_.empty()) restore_extra_only(burst_extra_.data(), pos_);
         on_keep_truncate(pos_, 0, burst_n_);

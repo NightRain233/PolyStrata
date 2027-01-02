@@ -727,6 +727,7 @@ class TestReasoningBudgetSafetyGuard(unittest.TestCase):
         self.svc = Service(self.engine, self.tok, self.tpl, model_name="qwen4-35b-a3b")
         self.svc.effort_end = True
         self.svc.reasoning_budget_tokens = 32
+        self.svc.reasoning_loop_recovery = False  # synthetic repeated THOUGHT tests budget guard, not loop guard
         self.httpd = serve(self.svc, port=0)
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -1004,14 +1005,14 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
         self.assertEqual(P.flag_value(args_16, "--prefill-cache-bias"), "1.0")
         self.assertEqual(P.flag_value(args_16, "--prefill-cache-bias-max"), "2048")
         self.assertIn("--prefill-prefetch", args_16)
-        self.assertEqual(P.flag_value(args_16, "--snap-dtype"), "fp16")
+        self.assertEqual(P.flag_value(args_16, "--snap-dtype"), "bf16")
         self.assertEqual(args_16.count("--snap-dtype"), 1)
         self.assertNotIn("effort_position", cfg_16)
         self.assertNotIn("effort_position", plan_16["cfg_updates"])
         self.assertNotIn("reasoning_budget_tokens", cfg_16)
         self.assertEqual(plan_16["profile"], "fast")
 
-        # 24 GB single-stream lossless also enables --snap-dtype fp16 when caches are active,
+        # 24 GB single-stream lossless also enables --snap-dtype bf16 when caches are active,
         # while disabling BOTH caches (--shared-prefix-mib 0 & --conversation-cache-mib 0) suppresses auto --snap-dtype
         cfg_24 = {"args": ["--metal-optimize", "--metal-memory", "balanced"]}
         ns_ll = type("A", (), {"poly_profile": "lossless"})()
@@ -1021,7 +1022,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             family="qwen4", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
             context=16384, parallel=1, draft=True,
         )
-        self.assertEqual(P.flag_value(cfg_24["args"], "--snap-dtype"), "fp16")
+        self.assertEqual(P.flag_value(cfg_24["args"], "--snap-dtype"), "bf16")
 
         cfg_no_cache = {
             "args": ["--metal-optimize", "--metal-memory", "balanced",
@@ -1242,7 +1243,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 self.assertIsNotNone(P.flag_value(args, "--shared-prefix-dir"))
                 self.assertEqual(P.flag_value(args, "--conversation-cache-mib"), exp_conv)
                 self.assertEqual(P.flag_value(args, "--conversation-cache-min-free-mib"), "1024")
-                self.assertEqual(P.flag_value(args, "--snap-dtype"), "fp16")
+                self.assertEqual(P.flag_value(args, "--snap-dtype"), "bf16")
                 self.assertEqual(args.count("--snap-dtype"), 1)
                 # Default is 100% lossless across all modes/tiers (lossy approximations require --force-fast)
                 for approx in ("--dense-requant", "--skip-weight", "--cache-bias",
@@ -1261,8 +1262,9 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(cfg_ff["args"], "--checkpoint-dtype"), "bf16")
 
             for mode in ("linger", "linger-batch2", "multi"):
+                # Stub filename has unknown quant -> compound precision guard keeps safe --kv q8_0 (never auto-nvfp4/basinkv)
                 args = dry_run(16, "--mode", mode)["args"]
-                self.assertEqual(P.flag_value(args, "--kv"), "nvfp4", mode)
+                self.assertEqual(P.flag_value(args, "--kv"), "q8_0", mode)
                 self.assertNotIn("--basinkv", args, mode)
                 self.assertNotIn("--basinkv-pool-mib", args, mode)
                 self.assertNotIn("--kv-whole", args, mode)
@@ -1285,12 +1287,11 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                         self.assertNotIn("--kv", args_bkv)
                         self.assertNotIn("--kv-whole", args_bkv)
 
-            # Long-context (<48 GB, CTX >= 32768) single / solo linger default to --kv nvfp4,
-            # while --no-basinkv falls back to --kv q8_0 and short contexts stay on --kv q8_0.
+            # Long-context (<48 GB, CTX >= 32768) single / solo linger on unknown-quant stub stay guarded at --kv q8_0
             for mode_extra in (("--mode", "single", "--context", "32768"),
                                ("--mode", "linger", "--batch", "1", "--context", "32768")):
                 a_long = dry_run(16, *mode_extra)["args"]
-                self.assertEqual(P.flag_value(a_long, "--kv"), "nvfp4", mode_extra)
+                self.assertEqual(P.flag_value(a_long, "--kv"), "q8_0", mode_extra)
                 self.assertNotIn("--basinkv", a_long, mode_extra)
                 a_long_q8 = dry_run(16, *mode_extra, "--no-basinkv")["args"]
                 self.assertEqual(P.flag_value(a_long_q8, "--kv"), "q8_0", mode_extra)
@@ -1552,9 +1553,9 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
 
             # Explicit --mode linger --batch 1 escape hatch switches cleanly to 1-slot Q8_0 KV (no --kv-whole)
             for ram_gb, chip_b1, exp_ctx, exp_conv, exp_sp, exp_snap, exp_budget in (
-                (16, "Apple M4", "24576", "1024", 512, "fp16", 0),
-                (18, "Apple M4", "24576", "1024", 512, "fp16", 0),
-                (24, "Apple M3", "32768", "1024", 512, "fp16", 0),
+                (16, "Apple M4", "24576", "1024", 512, "bf16", 0),
+                (18, "Apple M4", "24576", "1024", 512, "bf16", 0),
+                (24, "Apple M3", "32768", "1024", 512, "bf16", 0),
                 (48, "Apple M4 Max", "32768", "2048", 1024, None, 0),
                 (64, "Apple M5 Pro", "65536", "2048", 2048, None, 0),
                 (96, "Apple M5 Ultra", "131072", "8192", 8192, None, 0),
@@ -1564,7 +1565,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     a_b1 = cfg_b1["args"]
                     self.assertNotIn("parallel", cfg_b1)
                     self.assertEqual(P.flag_value(a_b1, "--max-context"), exp_ctx)
-                    self.assertEqual(P.flag_value(a_b1, "--kv"), "nvfp4" if (ram_gb == 24) else "q8_0")
+                    self.assertEqual(P.flag_value(a_b1, "--kv"), "q8_0")
                     self.assertNotIn("--kv-whole", a_b1)
                     self.assertNotIn("--basinkv", a_b1)
                     self.assertNotIn("--consensus-bias", a_b1)
@@ -1573,13 +1574,13 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     self.assertEqual(P.flag_value(a_b1, "--snap-dtype"), exp_snap)
                     self.assertEqual(cfg_b1["reasoning_budget_tokens"], exp_budget)
 
-            # --mode multi: <48 GB defaults to native --kv nvfp4 + fp16 snapshots; >=48 GB stays on lossless
+            # --mode multi: <48 GB uses bf16 snapshots (and guarded --kv q8_0 on unknown-quant stub); >=48 GB stays on lossless
             # --kv q8_0 WITHOUT --kv-whole (preserving metal_kv_cow, unless explicit --kv-whole or --basinkv)
             for ram_gb in (16, 24, 36):
                 cfg_m_lo = dry_run(ram_gb, "--mode", "multi")
-                self.assertEqual(P.flag_value(cfg_m_lo["args"], "--kv"), "nvfp4", ram_gb)
+                self.assertEqual(P.flag_value(cfg_m_lo["args"], "--kv"), "q8_0", ram_gb)
                 self.assertNotIn("--basinkv", cfg_m_lo["args"], ram_gb)
-                self.assertEqual(P.flag_value(cfg_m_lo["args"], "--snap-dtype"), "fp16", ram_gb)
+                self.assertEqual(P.flag_value(cfg_m_lo["args"], "--snap-dtype"), "bf16", ram_gb)
                 self.assertNotIn("--kv-whole", cfg_m_lo["args"], ram_gb)
             for ram_gb in (48, 64, 96, 256):
                 cfg_m_hi = dry_run(ram_gb, "--mode", "multi")
@@ -1593,7 +1594,8 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             cfg_m_bkv = dry_run(64, "--mode", "multi", "--basinkv")
             self.assertIn("--basinkv", cfg_m_bkv["args"])
             self.assertNotIn("--kv", cfg_m_bkv["args"])
-            self.assertEqual(P.flag_value(cfg_m_bkv["args"], "--snap-dtype"), "fp16")
+            # >= 48 GB RAM keeps engine-default f32 snapshots even under explicit --basinkv (never fp16)
+            self.assertNotIn("--snap-dtype", cfg_m_bkv["args"])
             self.assertNotIn("--kv-whole", cfg_m_bkv["args"])
 
             # Use the bundled vocabulary by default on <=24 GB Macs, off by default on >=32 GB Macs.
@@ -1726,20 +1728,20 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(cfg_64_fast["args"], "--dense-requant"), "q4_k")
             self.assertEqual(P.flag_value(cfg_64_fast["args"], "--consensus-bias"), "0.8")
 
-            # Explicit --mode linger-batch2 on 16 GB yields full 32K 2-slot native NVFP4 KV lossless (conv 1024)
+            # Explicit --mode linger-batch2 on 16 GB yields full 32K 2-slot guarded Q8_0 KV lossless (conv 1024) + bf16 snap
             cfg_lb2 = dry_run(16, "--mode", "linger-batch2")
             a_lb2 = cfg_lb2["args"]
             self.assertEqual(P.flag_value(a_lb2, "--max-context"), "32768")
             self.assertEqual(cfg_lb2["parallel"], 2)
             self.assertEqual(cfg_lb2["max_active_decode"], 2)
             self.assertEqual(cfg_lb2["decode_quantum"], 8)
-            self.assertEqual(P.flag_value(a_lb2, "--kv"), "nvfp4")
+            self.assertEqual(P.flag_value(a_lb2, "--kv"), "q8_0")
             self.assertNotIn("--basinkv", a_lb2)
             self.assertNotIn("--kv-whole", a_lb2)
             self.assertEqual(P.flag_value(a_lb2, "--conversation-cache-mib"), "1024")
             self.assertEqual(P.flag_value(a_lb2, "--batch-mtp"), "auto")
             self.assertNotIn("--consensus-bias", a_lb2)
-            self.assertEqual(P.flag_value(a_lb2, "--snap-dtype"), "fp16")
+            self.assertEqual(P.flag_value(a_lb2, "--snap-dtype"), "bf16")
             self.assertEqual(a_lb2.count("--snap-dtype"), 1)
 
             # --save-profile passes exact strata-poly --expert-profile flag (and dry-run creates no dirs)
@@ -1751,13 +1753,15 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             cfg_multi = dry_run(16, "--mode", "multi")
             self.assertEqual(P.flag_value(cfg_multi["args"], "--max-context"), "32768")
             self.assertEqual(cfg_multi["parallel"], 2)
-            self.assertEqual(P.flag_value(cfg_multi["args"], "--kv"), "nvfp4")
+            self.assertEqual(P.flag_value(cfg_multi["args"], "--kv"), "q8_0")
             self.assertNotIn("--basinkv", cfg_multi["args"])
             self.assertNotIn("--kv-whole", cfg_multi["args"])
 
-            # Binary --help compatibility check for Metal --kv nvfp4:
+            # Binary --help compatibility check for Metal --kv nvfp4 (on a 4-bit UD-Q4_K_XL model where nvfp4 is allowed):
             # an older strata-poly without "nvfp4.*Apple Silicon Metal" falls back to --kv q8_0 with a warning,
             # while a current binary advertising Metal nvfp4 keeps --kv nvfp4 cleanly.
+            model_file_4bit = Path(td) / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+            model_file_4bit.write_bytes(b"GGUF")
             old_stub = Path(td) / "strata-poly-old"
             old_stub.write_text(
                 "#!/bin/sh\necho '  --kv fmt   nvfp4 (alias fp4, Qwen4 on CUDA SM80+)' >&2\nexit 2\n",
@@ -1774,7 +1778,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                         if not k.startswith(("STRATA_", "POLYSTRATA_")) and k != "USE_DRAFT_VOCAB"}
             env_base.update(POLYSTRATA_TEST_RAM_GB="16", POLYSTRATA_TEST_CHIP="Apple M4")
             proc_old = subprocess.run(
-                ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
+                ["bash", str(RUN_QWEN4_SH), "--model", str(model_file_4bit), "--cache-dir", str(cache_dir),
                  "--dry-run", "--mode", "linger"],
                 capture_output=True, text=True, check=True,
                 env={**env_base, "POLYSTRATA_BIN": str(old_stub)},
@@ -1788,7 +1792,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertIn("q8_0", proc_old.stderr)
 
             proc_new = subprocess.run(
-                ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
+                ["bash", str(RUN_QWEN4_SH), "--model", str(model_file_4bit), "--cache-dir", str(cache_dir),
                  "--dry-run", "--mode", "linger"],
                 capture_output=True, text=True, check=True,
                 env={**env_base, "POLYSTRATA_BIN": str(new_stub)},
@@ -1812,7 +1816,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 self.assertEqual(P.flag_value(cfg_ll["args"], "--shared-prefix-mib"), exp_sp)
                 self.assertEqual(cfg_ll["effort_position"], "start")
                 if ram_gb <= 24:
-                    self.assertEqual(P.flag_value(cfg_ll["args"], "--snap-dtype"), "fp16")
+                    self.assertEqual(P.flag_value(cfg_ll["args"], "--snap-dtype"), "bf16")
                 else:
                     self.assertNotIn("--snap-dtype", cfg_ll["args"])
 
@@ -2302,6 +2306,7 @@ class TestDegenerateLoopCircuitBreaker(unittest.TestCase):
         #    and normal answer after `</think>` completes with finish_reason='stop'
         thinking_then_answer = ("step </reasoning> check\n" * 20) + "</think>All good, here is the answer."
         svc3, httpd3, port3 = self._serve_scripted(thinking_then_answer)
+        svc3.reasoning_loop_recovery = False  # isolate answering/tool-call loop guard from reasoning wrap on stateless MockEngine
         try:
             st, raw = self._post_raw(port3, "/v1/chat/completions", {
                 "model": "qwen4-35b-a3b",

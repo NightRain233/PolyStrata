@@ -1,6 +1,10 @@
 // src/poly/engine_state_io.cpp - Engine state/row snapshot I/O, pinned park & row ring,
 // host RAM locking/trimming/reclaim, and uncached GGUF file reads.
 #include "engine_internal.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#include "canon_wkey.hpp"
+#endif
 #include "cold_lut_cache.hpp"
 #include "cuda_elastic_evict_policy.hpp"
 #include "cuda_hw_topo.hpp"
@@ -2772,6 +2776,7 @@ bool Engine::read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy, bo
 
 void Engine::save_snap(void* dst, const float* src, size_t n) {
     if (n == 0) return;
+    snap_ovf_guard_.clear();
     if (snap_dtype_ == SnapDtype::kF32) {
         ck(cudaMemcpyAsync(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "snapshot save");
         return;
@@ -2788,55 +2793,13 @@ void Engine::save_snap(void* dst, const float* src, size_t n) {
     sync_st("snapshot save");
     std::vector<uint16_t> packed(n);
     if (snap_dtype_ == SnapDtype::kFP16) {
-        bool ovf = false;
-        for (size_t i = 0; i < n; ++i) {
-            float v = tmp[i];
-            if (!(v >= -65504.0f && v <= 65504.0f)) {
-                ovf = true;
-                v = std::isnan(v) ? 0.0f : (v > 0.0f ? 65504.0f : -65504.0f);
-            }
-            uint32_t u = 0;
-            std::memcpy(&u, &v, sizeof(u));
-            const uint32_t sign = (u >> 16) & 0x8000u;
-            const int exp = int((u >> 23) & 0xFFu) - 127 + 15;
-            uint32_t mant = u & 0x007FFFFFu;
-            if (exp <= 0) {
-                if (exp < -10) {
-                    packed[i] = static_cast<uint16_t>(sign);
-                } else {
-                    mant |= 0x00800000u;
-                    const int shift = 14 - exp;
-                    uint32_t half_mant = mant >> shift;
-                    const uint32_t rem = mant & ((1u << shift) - 1u);
-                    const uint32_t halfway = 1u << (shift - 1);
-                    if (rem > halfway || (rem == halfway && (half_mant & 1u))) ++half_mant;
-                    packed[i] = static_cast<uint16_t>(sign | half_mant);
-                }
-            } else if (exp >= 31) {
-                packed[i] = static_cast<uint16_t>(sign | 0x7BFFu);
-            } else {
-                uint32_t round_m = mant + 0x00000FFFu + ((mant >> 13) & 1u);
-                int e_out = exp;
-                if (round_m & 0x00800000u) {
-                    round_m = 0;
-                    ++e_out;
-                }
-                if (e_out >= 31) packed[i] = static_cast<uint16_t>(sign | 0x7BFFu);
-                else packed[i] = static_cast<uint16_t>(sign | (uint32_t(e_out) << 10) | (round_m >> 13));
-            }
+        const bool ovf = pack_f32_to_f16_snap(tmp.data(), packed.data(), n);
+        if (ovf && h_snap_ovf_) {
+            *h_snap_ovf_ = 1u;
+            std::atomic_thread_fence(std::memory_order_release);
         }
-        if (ovf && h_snap_ovf_) *h_snap_ovf_ = 1u;
     } else {
-        for (size_t i = 0; i < n; ++i) {
-            uint32_t u = 0;
-            std::memcpy(&u, &tmp[i], sizeof(u));
-            if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
-                packed[i] = 0x7FC0u;
-            } else {
-                u += 0x7FFFu + ((u >> 16u) & 1u);
-                packed[i] = static_cast<uint16_t>(u >> 16u);
-            }
-        }
+        pack_f32_to_bf16_snap(tmp.data(), packed.data(), n);
     }
     h2d(dst, packed.data(), n * sizeof(uint16_t));
     sync_st("snapshot save");
@@ -2852,6 +2815,54 @@ void Engine::restore_snap(float* dst, const void* src, size_t n) {
     } else {
         bf16_to_f32(static_cast<const uint16_t*>(src), dst, n, st_);
     }
+}
+
+bool Engine::check_snap_overflow_before_restore(int slot) {
+    if (!snap_ovf_guard_.detect_before_restore(snap_dtype_, h_snap_ovf_, slot)) {
+        return false;
+    }
+    check_snap_overflow_and_fallback();
+    return true;
+}
+
+void Engine::restore_snap_guarded(float* dst, const void* src, size_t n, int slot) {
+    if (n == 0) return;
+    if (check_snap_overflow_before_restore(slot)) {
+        throw SnapOverflowError(
+            "fp16 recurrent rollback snapshot overflowed (|v| > 65504 or non-finite); "
+            "aborted restore to protect live fp32 state and switched permanently to bf16");
+    }
+    restore_snap(dst, src, n);
+}
+
+void Engine::check_step_snap_overflow_before_keep(const int* kept) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool zero_copy_swap_active =
+        step_snap_zero_copy_ && supports_step_indirect_meta() && poly::cuda_indirect_graph_enabled();
+#else
+    constexpr bool zero_copy_swap_active = false;
+#endif
+    if (step_bmtp_ro_verify_ || zero_copy_swap_active || rec_dev_n_ == 0) return;
+    bool overflowed = false;
+    for (size_t i = 0; i < step_seqs_.size(); ++i) {
+        if (kept[i] < step_rows_[i] && i < step_snap_idx_.size() && step_snap_idx_[i] >= 0) {
+            if (snap_ovf_guard_.detect_before_restore(snap_dtype_, h_snap_ovf_, step_snap_idx_[i])) {
+                overflowed = true;
+            }
+        }
+    }
+    if (!overflowed) return;
+    snap_ovf_guard_.mark_buffer_overflowed();
+    for (size_t i = 0; i < step_seqs_.size(); ++i) {
+        if (kept[i] < step_rows_[i] && i < step_snap_idx_.size() && step_snap_idx_[i] >= 0) {
+            snap_ovf_guard_.mark_slot_overflowed(step_snap_idx_[i]);
+        }
+    }
+    check_snap_overflow_and_fallback();
+    throw SnapOverflowError(
+        "fp16 recurrent rollback snapshot overflowed (|v| > 65504 or non-finite); "
+        "aborted step rollback to protect live fp32 state and switched permanently to bf16");
 }
 
 void Engine::check_snap_overflow_and_fallback() {

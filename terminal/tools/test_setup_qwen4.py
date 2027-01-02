@@ -706,7 +706,8 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
         self.assertEqual(setup.qwen4_recommended_size(fam, 16), "IQ2_S")
         self.assertEqual(setup.qwen4_recommended_size(fam, 20), "Q2_K_XL")
         self.assertEqual(setup.qwen4_recommended_size(fam, 24), "IQ3_XXS")
-        self.assertEqual(setup.qwen4_recommended_size(fam, 64), "IQ3_XXS")
+        self.assertEqual(setup.qwen4_recommended_size(fam, 32), "IQ3_S")
+        self.assertEqual(setup.qwen4_recommended_size(fam, 64), "IQ3_S")
         self.assertEqual(setup.qwen4_recommended_size(setup.QWEN4_FAMILIES["qwen4"], 32), "UD-Q4_K_XL")
         # the n-gram table is not counted as model files by the fit label
         from strata_control import fit_label
@@ -987,7 +988,8 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
         self.assertEqual(setup.qwen4_recommended_size(fam, 16), "IQ2_S")
         self.assertEqual(setup.qwen4_recommended_size(fam, 20), "Q2_K_XL")
         self.assertEqual(setup.qwen4_recommended_size(fam, 24), "IQ3_XXS")
-        self.assertEqual(setup.qwen4_recommended_size(fam, 64), "IQ3_XXS")
+        self.assertEqual(setup.qwen4_recommended_size(fam, 32), "IQ3_S")
+        self.assertEqual(setup.qwen4_recommended_size(fam, 64), "IQ3_S")
         # the n-gram table is not counted as model files by the fit label
         from strata_control import fit_label
         self.assertEqual(fit_label.files_gb("qwen4-gsq-swift", "IQ2_S", fam["models"]["IQ2_S"]), 13.3)
@@ -1614,23 +1616,13 @@ class Qwen4ThreeBitKvGuardrailAndBasinKvQsaTests(unittest.TestCase):
                     self.assertNotEqual(rec["kv"], "nvfp4", (m, gpu))
                     self.assertNotIn("nvfp4", rec["args"], (m, gpu))
 
-        # Verified Tier 1: Apple M4 16 GB Metal + 3-bit
+        # Verified Tier 1: Apple M4 16 GB Metal + 3-bit (q8_0 via precision_guard; --basinkv stays opt-in only)
         rec_m4 = setup.qwen4_recommended_kv("IQ3_XXS", family="qwen4-gsq", gpu=self.GPU_APPLE_M4_16G, ram_gb=16.0, is_mac=True)
         self.assertIsNotNone(rec_m4)
         self.assertEqual(rec_m4["tier"], "apple_m4_16gb")
-        self.assertIsNone(rec_m4["kv"])
-        self.assertTrue(rec_m4["basinkv"])
-        self.assertEqual(
-            rec_m4["args"],
-            [
-                "--basinkv",
-                "--basinkv-index", "sphere",
-                "--basinkv-kv-quant", "wht_int4",
-                "--basinkv-hot-quant", "q8_0",
-                "--basinkv-qsa",
-                "--basinkv-pool-mib", "384",
-            ],
-        )
+        self.assertEqual(rec_m4["kv"], "q8_0")
+        self.assertFalse(rec_m4["basinkv"])
+        self.assertEqual(rec_m4["args"], ["--kv", "q8_0"])
 
         # Verified Tier 2: CUDA SM120 8 GB + 3-bit (supports both int and "sm_120" arch forms)
         for arch_val in (120, "120", "sm_120"):
@@ -1695,15 +1687,16 @@ class Qwen4ThreeBitKvGuardrailAndBasinKvQsaTests(unittest.TestCase):
             for fam, model, cli_kv, cfg_name in (
                 ("qwen4", "UD-Q3_K_XL", "nvfp4", "strata-qwen4-ud-q3_k_xl.json"),
                 ("qwen4-gsq", "IQ3_S", "fp4", "strata-qwen4-gsq-iq3_s.json"),
+                ("qwen4-gsq", "IQ2_S", "nvfp4", "strata-qwen4-gsq-iq2_s.json"),
             ):
                 with self.subTest(fam=fam, model=model, kv=cli_kv), tempfile.TemporaryDirectory() as tmp:
                     t = Path(tmp)
                     a = self._base_args(t, family=fam, model=model, vision="no", kv=cli_kv)
                     rc, out = self._run_install(t, a, gpu=self.GPU_SM120_8G)
                     self.assertEqual(rc, 0, out)
-                    self.assertIn("3-bit Qwen4 weights", out)
+                    self.assertIn("[precision-guard] WARNING", out)
+                    self.assertIn("<4-bit weights", out)
                     self.assertIn("--kv q8_0", out)
-                    self.assertIn("--basinkv --basinkv-qsa", out)
                     self.assertNotIn("keeping fp16", out)
                     cfg_path = t / cfg_name
                     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -1713,7 +1706,7 @@ class Qwen4ThreeBitKvGuardrailAndBasinKvQsaTests(unittest.TestCase):
                     a_rerun = self._base_args(t, family=fam, model=model, vision="no", kv=None)
                     rc2, out2 = self._run_install(t, a_rerun, gpu=self.GPU_SM120_8G)
                     self.assertEqual(rc2, 0, out2)
-                    self.assertIn("3-bit Qwen4 weights", out2)
+                    self.assertIn("[precision-guard] WARNING", out2)
                     self.assertNotIn("keeping fp16", out2)
                     cfg2 = json.loads(cfg_path.read_text(encoding="utf-8"))
                     self.assertEqual(cfg2["args"][cfg2["args"].index("--kv") + 1], "nvfp4")
@@ -1988,7 +1981,7 @@ class Qwen4ThreeBitKvGuardrailAndBasinKvQsaTests(unittest.TestCase):
         cases = [
             ("sm89_24gb_4bit", "linux", "qwen4", "UD-Q4_K_XL", self.GPU_SM89_24G, 64.0, "strata-qwen4-ud-q4_k_xl.json", "--kv nvfp4"),
             ("sm120_8gb_3bit", "linux", "qwen4-gsq", "IQ3_S", self.GPU_SM120_8G, 32.0, "strata-qwen4-gsq-iq3_s.json", "--kv q8_0"),
-            ("apple_m4_16gb_3bit", "darwin", "qwen4-gsq", "IQ3_XXS", self.GPU_APPLE_M4_16G, 16.0, "strata-qwen4-gsq-iq3_xxs.json", "--basinkv-qsa"),
+            ("apple_m4_16gb_3bit", "darwin", "qwen4-gsq", "IQ3_XXS", self.GPU_APPLE_M4_16G, 16.0, "strata-qwen4-gsq-iq3_xxs.json", "--kv q8_0"),
         ]
         for label, plat, fam, model, gpu, ram, cfg_name, tip_needle in cases:
             with self.subTest(label=label), mock.patch.object(setup.sys, "platform", plat), \

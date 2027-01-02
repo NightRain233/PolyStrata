@@ -716,7 +716,9 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.q6n8_wide_head_r256 = true;
     d.df2_head_q6k_n8_wide = true;
     d.moe_gu_f16_tn16 = true;
-    d.moe_gu_f16_k256 = true;
+    // Disabled by default: eliminates T=0 non-determinism and sampled accuracy degradation on M5 Ultra;
+    // explicit STRATA_METAL_MOE_GU_F16_K256=1 opt-in remains supported.
+    d.moe_gu_f16_k256 = false;
     d.dense_a10_b64 = true;
     d.gr_a10_b32_devlo = true;
     d.gr_a10_b32_r127 = true;

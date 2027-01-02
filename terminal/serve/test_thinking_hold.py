@@ -133,6 +133,7 @@ class HoldCase(unittest.TestCase):
         self.tok = ThinkTokenizer()
         self.engine = WindowEngine(self.tok, **kw)
         svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.reasoning_loop_recovery = False  # synthetic repeated filler thought tests hold, not loop guard
         self.svc = svc
         self.httpd = serve(svc, port=0)
         self.addCleanup(self.httpd.server_close)

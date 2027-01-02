@@ -24,6 +24,7 @@ class ContextOverflow(unittest.TestCase):
         tok = ByteTokenizer()
         cls.engine = MockEngine(tok, "ok", max_context=CTX)
         cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.svc.reasoning_close_retry = False  # mock reply has no </think>; these tests check overflow errors
         cls.httpd = serve(cls.svc, port=0)
         cls.port = cls.httpd.server_address[1]
 

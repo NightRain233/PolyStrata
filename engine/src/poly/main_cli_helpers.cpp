@@ -200,7 +200,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
                const std::vector<int32_t>* bin_ids,
                bool* co_wait, bool* no_preempt, std::string* req_id,
                bool* commit_end, bool* is_bg, std::string* pos3d_spec,
-               bool* ul_wave) {
+               bool* ul_wave, int64_t* pen_from) {
     req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
     if (co_wait) *co_wait = false;
     if (no_preempt) *no_preempt = false;
@@ -209,6 +209,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     if (is_bg) *is_bg = false;
     if (pos3d_spec) pos3d_spec->clear();
     if (ul_wave) *ul_wave = false;
+    if (pen_from) *pen_from = -1;
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
     ephemeral = false;
@@ -240,6 +241,11 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
         else if (key == "top_k") s.top_k = std::atoi(v);
         else if (key == "min_p") s.min_p = std::strtof(v, nullptr);
         else if (key == "penalty_last_n") s.penalty_last_n = std::atoi(v);
+        else if (key == "pen_from") {
+            int64_t pf = -1;
+            if (!strata::poly::parse_pen_from(v, pf)) return false;
+            if (pen_from) *pen_from = pf;
+        }
         else if (key == "penalty_repeat") s.penalty_repeat = std::strtof(v, nullptr);
         else if (key == "penalty_freq") s.penalty_freq = std::strtof(v, nullptr);
         else if (key == "penalty_present") s.penalty_present = std::strtof(v, nullptr);

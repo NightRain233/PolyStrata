@@ -237,7 +237,7 @@ class MuseGlimmerOutputParser(OutputParser):
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
                  call_format: str = "muse_glimmer", opened: bool = False, compact_think: bool = False,
-                 plain_content: bool = False):
+                 plain_content: bool = False, think_end_id: int | None = None):
         self.mode = "content" if opened else "header"
         self.recipient = ""
         self._commentary_lead = False
@@ -248,7 +248,7 @@ class MuseGlimmerOutputParser(OutputParser):
         self._call_scanning = False
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=False,
                          declared_only=declared_only, deferred=deferred, call_format="function", opened=False,
-                         plain_content=plain_content)
+                         plain_content=plain_content, think_end_id=think_end_id)
         self.call_format = "muse_glimmer"
         self._buf = ""
         self._call_parts.clear()
@@ -350,7 +350,7 @@ class MuseGlimmerOutputParser(OutputParser):
         self._call_tail = tail_slice[lt:] if lt >= 0 else ""
         return False
 
-    def feed(self, delta: str) -> list[Event]:
+    def feed(self, delta: str, *, token_id: int | None = None) -> list[Event]:
         if self.mode == "call" and self._call_scanning:
             if not delta:
                 return []

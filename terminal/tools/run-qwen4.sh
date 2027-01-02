@@ -80,14 +80,14 @@ usage() {
 所有分档、三色准入与参数配方由唯一真源 `python3 -m serve.linger_profile` 统一规划。
 
 内置模式 (--mode):
-  multi            [默认] 32K 2 路并发无损配置（<48 GB 自动启用原生 --kv nvfp4 + fp16 快照，可用 --basinkv 切回 BasinKV 或 --no-basinkv 强制 q8_0；>=48 GB 保持无损 --kv q8_0 保留 KV CoW + 共享前缀持久化 + 对话缓存）
+  multi            [默认] 32K 2 路并发无损配置（<48 GB 自动启用原生 --kv nvfp4 / q8_0 + bf16 快照，可用 --basinkv 切回 BasinKV 或 --no-basinkv 强制 q8_0；>=48 GB 保持无损 --kv q8_0 保留 KV CoW + 共享前缀持久化 + 对话缓存）
   linger           Linger 按实测硬件白名单自动分档模式（全档位默认 100% 无损 + 真多路并发，未测机型保守兜底不外推；可用 --batch/--context/--lossless/--force-fast 显式覆盖）:
-                     - apple9-m4-16g / apple10-m5-16g (<=18 GB): 24K 2 路无损原生 NVFP4 KV（--kv nvfp4 + fp16 快照 + 512 MiB 对话缓存 + 512 MiB 共享前缀 + batch-mtp auto；加 --batch 1 回退 24K 单路 Q8_0 KV）
-                     - apple9-m3-24g (24 GB): 32K 2 路无损原生 NVFP4 KV（--kv nvfp4 + fp16 快照 + 1024 MiB 对话缓存 + 512 MiB 共享前缀）
+                     - apple9-m4-16g / apple10-m5-16g (<=18 GB): 24K 2 路无损（>=4-bit 用 --kv nvfp4、<4-bit 自动升 --kv q8_0 + bf16 快照 + 512 MiB 对话缓存 + 512 MiB 共享前缀 + batch-mtp auto；加 --batch 1 回退 24K 单路 Q8_0 KV）
+                     - apple9-m3-24g (24 GB): 32K 2 路无损（>=4-bit 用 --kv nvfp4、<4-bit 自动升 --kv q8_0 + bf16 快照 + 1024 MiB 对话缓存 + 512 MiB 共享前缀）
                      - apple10-pro-64g (M5 Pro 64 GB): 64K 4 路 100% 无损（--kv q8_0 保留 metal_kv_cow + 2048 MiB 对话缓存 + 2048 MiB 共享前缀）
                      - apple10-ultra-96g+ (M5 Ultra >=96 GB): 128K 8 路旗舰 100% 无损（--kv q8_0 保留 metal_kv_cow 与 uma_active_kv_reclaim + 8192 MiB 缓存 + decode_quantum=16）
                      - 未测大内存 Mac (48–95 GB / >=96 GB): 保守兜底（48–95 GB: 32K 2 路；>=96 GB: 64K 4 路），不外推实测旗舰档
-  linger-batch2    强制 32K 双路防阻塞无损模式（<48 GB 用原生 --kv nvfp4 + fp16 快照；>=48 GB 用无损 --kv q8_0）
+  linger-batch2    强制 32K 双路防阻塞无损模式（<48 GB 用原生 --kv nvfp4 / q8_0 + bf16 快照；>=48 GB 用无损 --kv q8_0）
   single           16K 单路无损模式（开启 1024 MiB 对话缓存 + 512 MiB 共享前缀持久化，避免后台调用冲掉主会话）
   single-lossless  16K 100% 无损单路模式（严格零近似损失；保留无损 KV 缓存与默认 answer_room 动态回答预留）
 
@@ -108,7 +108,7 @@ usage() {
   --prefill-bias-max <N>     覆盖 --prefill-cache-bias-max（32..4096，默认 2048，仅在 --force-fast 时生效）
   --kv <FMT>                 覆盖 --kv 格式（fp16 | q8_0 | nvfp4 | q4_0 | k8v4）
   --kv-whole                 显式预分配整段 KV 缓存（默认关闭以保留 metal_kv_cow / uma_active_kv_reclaim）
-  --snap-dtype <FMT>         覆盖 --snap-dtype（f32 | fp16 | bf16；<=24 GB 开启缓存或 <48 GB 多路默认 fp16；>=48 GB 无损默认省略）
+  --snap-dtype <FMT>         覆盖 --snap-dtype（f32 | fp16 | bf16；<=24 GB 开启缓存或 <48 GB 多路默认 bf16；>=48 GB 无损默认省略）
   --ple-direct               显式启用 --ple-direct（<32 GB 默认开启，>=32 GB 默认使用 --ple-mmap）
   --ple-mmap                 显式启用 --ple-mmap（>=32 GB 默认开启）
   --prompt-batch <N>         覆盖 --prompt-batch（<32 GB M1–M4 默认 256、M5+ 默认 512，>=32 GB 默认省略由引擎决定：1024，Apple10 >=64 GiB 自动 4096）
@@ -503,6 +503,9 @@ plan = data["plan"]
 cfg = data["config"]
 sp = plan["strata_profile"]
 args = cfg["args"]
+
+for pg_w in (plan.get("precision_guard_warnings") or []):
+    print(str(pg_w), file=sys.stderr)
 
 if engine_help:
     if "--basinkv-pool-mib" in args and "--basinkv-pool-mib" not in engine_help:
