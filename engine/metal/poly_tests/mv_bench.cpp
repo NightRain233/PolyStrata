@@ -66,6 +66,87 @@ int main(int argc,char** argv){
     const std::string source=blocks+"#define MV_DEQ\n"+md::read_source(STRATA_POLY_QUANT_SOURCE);
     const std::string old_source=old?blocks+"#define NVFP4_ROWS 4\n"+md::read_source(old):"";
     g::Stream s;ck(g::stream_create(&s));g::metal::set_optimize(true);
+    // muse_lowbit: same-window A/B micro-benchmark for 7 low-bit mma256 formats (IQ2_S, Q2_K, Q3_K, IQ2_XS, IQ2_XXS,
+    // IQ1_M, IQ1_S) on Muse-Glimmer dense shapes (6656->19968 and 19968->6656, R=4,8): baseline (M3_OPS_OPT=0) vs mma256 (M3_OPS_OPT=1).
+    if(only=="muse_lowbit"){
+        auto want_type=[&](int t){
+            return argc<=2 || !argv[2][0] || std::find(types.begin(),types.end(),t)!=types.end();
+        };
+        struct Sh{int ni,no;};
+        std::vector<Sh> shapes={{6656,19968},{19968,6656}};
+        if(const char* e=std::getenv("MV_MUSE_SHAPES"); e && *e){
+            shapes.clear();std::stringstream ss(e);std::string t;
+            while(std::getline(ss,t,','))if(t.find('x')!=std::string::npos)shapes.push_back({std::stoi(t),std::stoi(t.substr(t.find('x')+1))});
+            if(shapes.empty()) shapes={{6656,19968},{19968,6656}};
+        }
+        std::vector<int> row_list={4,8};
+        if(const char* e=std::getenv("MV_MUSE_ROWS"); e && *e){
+            row_list.clear();std::stringstream ss(e);std::string t;
+            while(std::getline(ss,t,','))if(!t.empty())row_list.push_back(std::stoi(t));
+            if(row_list.empty()) row_list={4,8};
+        }
+        md::set_metal_autotune_override_for_test(1);
+        std::printf("%-10s %-14s %4s %9s %9s %10s %10s %8s %9s %6s\n",
+                    "type","shape","rows","base ms","mma ms","base GB/s","mma GB/s","speedup","max_rel","check");
+        for(int type:{22,10,11,17,16,29,19,21,18,23}){
+            if(!want_type(type)) continue;
+            for(const Sh& sh:shapes){
+                if(sh.ni%int(ggml_blck_size(ggml_type(type)))) continue;
+                const size_t per=k::native_mmvq_weight_bytes(type,sh.ni,sh.no);
+                const int copies=per>(96ull<<20)?1:std::clamp<int>(int((96ull<<20)/std::max<size_t>(per,1)),2,8);
+                auto one=make_quant_rows(type,sh.ni,sh.no);
+                Buffer dw(per*copies);
+                for(int e=0;e<copies;++e) ck(g::memcpy_sync(static_cast<unsigned char*>(dw.ptr)+per*e,one.data(),per,g::kHostToDevice));
+                const int maxr=*std::max_element(row_list.begin(),row_list.end());
+                Buffer dx(values(size_t(maxr)*size_t(sh.ni))),q(k::native_q8_1_bytes(sh.ni,maxr)),
+                       y0(size_t(maxr)*size_t(sh.no)*4),y1(size_t(maxr)*size_t(sh.no)*4);
+                k::native_quantize_q8_1(dx.as(),q.ptr,sh.ni,maxr,s);
+                ck(g::stream_synchronize(s));
+                for(int rows:row_list){
+                    auto run_one=[&](bool mma_on,int i){
+                        md::set_metal_m3_ops_opt_for_test(mma_on?1:0);
+                        g::metal::set_optimize(true);
+                        const void* w=static_cast<unsigned char*>(dw.ptr)+per*(i%copies);
+                        k::native_mmvq(type,w,q.ptr,mma_on?y1.as():y0.as(),sh.ni,sh.no,rows,s);
+                    };
+                    run_one(false,0);run_one(true,0);ck(g::stream_synchronize(s));
+                    auto ref=y0.read(size_t(rows)*size_t(sh.no)),got=y1.read(size_t(rows)*size_t(sh.no));
+                    float max_rel=0.f;bool finite_ok=true;
+                    for(size_t i=0;i<ref.size();++i){
+                        if(!std::isfinite(got[i]) || !std::isfinite(ref[i])) finite_ok=false;
+                        max_rel=std::max(max_rel,std::fabs(got[i]-ref[i])/(1.0f+std::fabs(ref[i])));
+                    }
+                    const bool ok=finite_ok && max_rel<1e-3f;
+                    int reps=std::max(4,std::min(reps0,60));
+                    const auto t0=std::chrono::steady_clock::now();
+                    for(int i=0;i<reps;++i) run_one(true,i);
+                    ck(g::stream_synchronize(s));
+                    const double us0=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-t0).count();
+                    if(us0<25000) reps=std::min(kMaxReps,int(reps*25000.0/std::max(us0,1.0))+1);
+                    else if(us0>150000) reps=std::max(4,int(reps*50000.0/us0));
+                    double best_ms[2]={1e30,1e30};
+                    for(int r=0;r<rounds;++r) for(int v=0;v<2;++v){
+                        run_one(v!=0,0);ck(g::stream_synchronize(s));
+                        const int r_cnt=(v==0)?std::max(2,std::min(reps,8)):reps;
+                        const auto a0=std::chrono::steady_clock::now();
+                        for(int i=1;i<=r_cnt;++i) run_one(v!=0,i);
+                        ck(g::stream_synchronize(s));
+                        best_ms[v]=std::min(best_ms[v],std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-a0).count()/r_cnt);
+                    }
+                    const double bytes=double(per)+double(k::native_q8_1_bytes(sh.ni,rows))+4.0*double(sh.no)*rows;
+                    char shs[32];std::snprintf(shs,sizeof shs,"%d->%d",sh.ni,sh.no);
+                    std::printf("%-10s %-14s %4d %9.3f %9.3f %10.2f %10.2f %7.2fx %9.2e %6s\n",
+                                ggml_type_name(ggml_type(type)),shs,rows,best_ms[0],best_ms[1],
+                                bytes/(best_ms[0]*1e6),bytes/(best_ms[1]*1e6),
+                                best_ms[0]/best_ms[1],max_rel,ok?"OK":"FAIL");
+                    std::fflush(stdout);
+                }
+            }
+        }
+        md::set_metal_m3_ops_opt_for_test(-1);
+        md::set_metal_autotune_override_for_test(-1);
+        ck(g::stream_destroy(s));ggml_quantize_free();return 0;
+    }
     if(only=="qwen4_bw2"){
         auto make_quant_rows=[](int type,int ni,int no){
             const size_t rb=k::native_mmvq_weight_bytes(type,ni,1);

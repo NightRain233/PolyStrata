@@ -636,7 +636,7 @@ void apply_apple9_m3_compute_layer(MetalTierDefaults& d) noexcept {
     // Hardware-verified prefill/decode compute kernels on Apple9 M3 (0.0 MiB swap):
     // - gdn_wy_m3 (m3_bf16_f16 & prefill_gr_f16 stay false on M3)
     // - qsa_score_v3 + v4 + v3_stream + pure Metal 3 fallback qsa_score_m3_u16
-    // - m3_ops_opt + batch_df2_max_rows=6
+    // - m3_ops_opt + lowbit_mma256 + batch_df2_max_rows=6
     d.batch_df2_max_rows = 6;
     d.gdn_wy_m3 = true;
     d.qsa_score_v3 = true;
@@ -644,6 +644,7 @@ void apply_apple9_m3_compute_layer(MetalTierDefaults& d) noexcept {
     d.qsa_score_v3_stream = true;
     d.qsa_score_m3_u16 = true;
     d.m3_ops_opt = true;
+    d.lowbit_mma256 = true;
 }
 
 void apply_apple9_m4_compute_layer(MetalTierDefaults& d) noexcept {
