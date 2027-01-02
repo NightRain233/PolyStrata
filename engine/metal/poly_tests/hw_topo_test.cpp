@@ -206,6 +206,8 @@ static_assert(noexcept(metal_m3_ops_opt_policy(nullptr, true, true, hw_topo(), t
               "metal_m3_ops_opt_policy(5-arg) must be noexcept");
 static_assert(noexcept(df2_gemm_q4_r16_enabled_for(hw_topo(), -1, true, true, true, 16, 6656, true)),
               "df2_gemm_q4_r16_enabled_for() must be noexcept");
+static_assert(noexcept(metal_lowbit_mma256_enabled()),
+              "metal_lowbit_mma256_enabled() must be noexcept");
 
 namespace {
 
@@ -1138,6 +1140,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.qsa_score_m3_u16);
     CHECK(!d.m3_ops_opt);
     CHECK(!d.df2_q4_mma32_r16);
+    CHECK(!d.lowbit_mma256);
     // Muse-Glimmer-1.5-30B verified Metal defaults (15 shared + 8 Ultra-only)
     CHECK(!d.muse_q4k_mpp);
     CHECK(!d.muse_q4k_m5u);
@@ -1383,6 +1386,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(!d.qsa_score_m3_u16);
     CHECK(!d.m3_ops_opt);
     CHECK(!d.df2_q4_mma32_r16);
+    CHECK(!d.lowbit_mma256);
     // Muse-Glimmer-1.5-30B verified Metal defaults: strictly scoped to is_muse_glimmer
     // (all 23 Muse defaults ON on verified apple10-64g+ and apple10-ultra-96g+;
     // all 23 OFF when !is_muse_glimmer or !verified_l2).
@@ -1680,6 +1684,7 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.moe_agg_window == 12288);
         CHECK(d.m3_ops_opt);
         CHECK(d.df2_q4_mma32_r16);
+        CHECK(d.lowbit_mma256);
         CHECK(d.auto_ple_direct);
         CHECK(d.ple_global_prefetch);
         d.skip_unused_mmq = false;
@@ -1715,6 +1720,7 @@ void test_gate1_tier_defaults_matrix() {
         d.moe_agg_window = 0;
         d.m3_ops_opt = false;
         d.df2_q4_mma32_r16 = false;
+        d.lowbit_mma256 = false;
         d.auto_ple_direct = false;
         d.ple_global_prefetch = false;
         check_all_tier_defaults_baseline(d);
@@ -2072,6 +2078,7 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.moe_agg_window == 12288);
         CHECK(d.m3_ops_opt);
         CHECK(d.df2_q4_mma32_r16);
+        CHECK(d.lowbit_mma256);
         CHECK(d.auto_ple_direct);
         CHECK(d.ple_global_prefetch);
         d.skip_unused_mmq = false;
@@ -2107,6 +2114,7 @@ void test_gate1_tier_defaults_matrix() {
         d.moe_agg_window = 0;
         d.m3_ops_opt = false;
         d.df2_q4_mma32_r16 = false;
+        d.lowbit_mma256 = false;
         d.auto_ple_direct = false;
         d.ple_global_prefetch = false;
         check_all_tier_defaults_baseline(d);
@@ -2308,6 +2316,7 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
         CHECK(d.moe_agg_window == 12288);
         CHECK(d.m3_ops_opt);
         CHECK(d.df2_q4_mma32_r16);
+        CHECK(d.lowbit_mma256);
         CHECK(d.auto_ple_direct);
         CHECK(d.ple_global_prefetch);
         d.skip_unused_mmq = false;
@@ -2343,6 +2352,7 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
         d.moe_agg_window = 0;
         d.m3_ops_opt = false;
         d.df2_q4_mma32_r16 = false;
+        d.lowbit_mma256 = false;
         d.auto_ple_direct = false;
         d.ple_global_prefetch = false;
         check_all_tier_defaults_baseline(d);
@@ -8399,6 +8409,7 @@ void test_orthogonal_ram_band_memory_and_compute_layers() {
             CHECK(d.moe_agg_window == 0);
             CHECK(!d.m3_ops_opt);
             CHECK(!d.df2_q4_mma32_r16);
+            CHECK(!d.lowbit_mma256);
         }
     }
 
@@ -8431,6 +8442,7 @@ void test_orthogonal_ram_band_memory_and_compute_layers() {
             CHECK(d.qsa_score_m3_u16);
             CHECK(d.m3_ops_opt);
             CHECK(d.df2_q4_mma32_r16);
+            CHECK(d.lowbit_mma256);
             // Non-M3 / 16G-only fields stay false
             CHECK(!d.bell_card_rows);
             CHECK(!d.bco_multi_wave);
@@ -8447,8 +8459,8 @@ void test_orthogonal_ram_band_memory_and_compute_layers() {
             CHECK(!off.end_read_stage_free && !off.end_read_unclamp && !off.bco_warm_resume);
             CHECK(off.partial_auto_window == 0 && off.moe_agg_window == 0 && off.batch_df2_max_rows == 0);
             CHECK(!off.gdn_wy_m3 && !off.qsa_score_v3 && !off.qsa_score_v4 && !off.qsa_score_v3_stream);
-            CHECK(!off.qsa_score_m3_u16 && !off.m3_ops_opt && !off.df2_q4_mma32_r16 && !off.skip_unused_mmq &&
-                  !off.end_read_swap_reclaim);
+            CHECK(!off.qsa_score_m3_u16 && !off.m3_ops_opt && !off.df2_q4_mma32_r16 && !off.lowbit_mma256 &&
+                  !off.skip_unused_mmq && !off.end_read_swap_reclaim);
         }
     }
 
@@ -8465,7 +8477,7 @@ void test_orthogonal_ram_band_memory_and_compute_layers() {
         CHECK(dm4.batch_df2_max_rows == 6 && dm4.m3_bf16_f16 && dm4.gdn_wy_m3 && dm4.prefill_gr_f16);
         CHECK(dm4.qsa_score_v3 && dm4.qsa_score_v4 && dm4.qsa_score_v3_stream && dm4.qsa_score_m3_u16);
         CHECK(!dm4.pool_uncached_512 && !dm4.auto_ple_direct && !dm4.ple_global_prefetch && !dm4.m3_ops_opt &&
-              !dm4.df2_q4_mma32_r16);
+              !dm4.df2_q4_mma32_r16 && !dm4.lowbit_mma256);
         CHECK(!dm4.end_read_stage_free && !dm4.end_read_unclamp && dm4.moe_agg_window == 0);
 
         const MetalTierDefaults dm5 = metal_tier_defaults(m5_16g, true, false, muse);
@@ -8475,7 +8487,7 @@ void test_orthogonal_ram_band_memory_and_compute_layers() {
         CHECK(dm5.pool_uncached_512 == !muse);
         CHECK(dm5.prefill_a10 && dm5.dense_a10 && dm5.gdn_a10_mode == 2);
         CHECK(!dm5.prefill_gr_f16 && !dm5.gdn_wy_m3 && !dm5.m3_ops_opt && !dm5.df2_q4_mma32_r16 &&
-              dm5.batch_df2_max_rows == 0);
+              !dm5.lowbit_mma256 && dm5.batch_df2_max_rows == 0);
         CHECK(!dm5.auto_ple_direct && !dm5.ple_global_prefetch && dm5.moe_agg_window == 0);
 
         const MetalTierDefaults d64 = metal_tier_defaults(m5_64g, true, false, muse);
@@ -8483,7 +8495,7 @@ void test_orthogonal_ram_band_memory_and_compute_layers() {
         CHECK(d64.metal_kv_cow && d64.qsa_a10_dense_nvfp4 && d64.planar_moe_n16 && d64.gdn_conv_adjoint_fused);
         CHECK(d64.prefill_a10 == !muse && d64.draft_screen == !muse);
         CHECK(!d64.aimd_uma && !d64.disk_kv_direct_mount && !d64.auto_ple_direct && !d64.ple_global_prefetch &&
-              !d64.df2_q4_mma32_r16);
+              !d64.df2_q4_mma32_r16 && !d64.lowbit_mma256);
     }
 }
 
@@ -8583,6 +8595,131 @@ void test_df2_q4_mma32_r16_whitelist() {
     }
 }
 
+void test_apple9_m3_24g_lowbit_mma256_whitelist() {
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+        MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib * GiB;
+        return t;
+    };
+    const int lowbit_types[] = {10, 11, 16, 17, 19, 22, 29};
+    const bool prev_opt = strata::gpu::metal::optimize();
+    const bool env_unset = (std::getenv("STRATA_METAL_M3_OPS_OPT") == nullptr);
+
+    // 1. Positive whitelist: apple9-m3-24g (8c/10c 24 GiB) -> lowbit_mma256=true by default;
+    //    AUTOTUNE=0, M3_OPS_OPT=0, and optimize=false atomically roll back to false / NT=0.
+    for (const MetalHwTopo& t : {make_topo(false, false, 15, 8, 24),
+                                 make_topo(false, false, 15, 10, 24)}) {
+        CHECK(is_apple9_m3_24g_tier(t));
+        for (bool broad : {false, true}) {
+            for (bool muse : {false, true}) {
+                CHECK(metal_tier_defaults(t, true, broad, muse).lowbit_mma256);
+                CHECK(!metal_tier_defaults(t, false, broad, muse).lowbit_mma256);
+            }
+        }
+        set_hw_topo_override_for_test(&t);
+        strata::gpu::metal::set_optimize(true);
+        set_metal_autotune_override_for_test(1);
+        set_metal_m3_ops_opt_for_test(-1);
+
+        if (env_unset) {
+            CHECK(metal_lowbit_mma256_enabled());
+            for (int tp : lowbit_types) {
+                for (int r : {2, 3, 4, 7, 8}) {
+                    CHECK(metal_mma256_nt_for_test(tp, r, 19968u, 6656) == 2);
+                    CHECK(metal_mma256_nt_for_test(tp, r, 6656u, 6656) == 2);
+                    CHECK(metal_mma256_nt_for_test(tp, r, 4096u, 512) == 2);
+                    CHECK(metal_mma256_nt_for_test(tp, r, 2048u, 512) == 2);
+                    CHECK(metal_mma256_nt_for_test(tp, r, 512u, 512) == 1);
+                    CHECK(metal_mma256_nt_for_test(tp, r, 300u, 512) == 1);
+                    CHECK(metal_mma256_nt_for_test(tp, r, 260u, 512) == 1);
+                    CHECK(metal_mma256_nt_for_test(tp, r, 256u, 256) == 1);
+                    CHECK(metal_mma256_nt_for_test(tp, r, 128u, 512) == 0);
+                    CHECK(metal_mma256_nt_for_test(tp, r, 4096u, 128) == 0);
+                }
+                CHECK(metal_mma256_nt_for_test(tp, 1, 19968u, 6656) == 0);
+                CHECK(metal_mma256_nt_for_test(tp, 9, 19968u, 6656) == 0);
+            }
+            // IQ3_XXS(18) / IQ3_S(21) remain strictly excluded on non-Apple10
+            CHECK(metal_mma256_nt_for_test(18, 4, 4096u, 2048) == 0);
+            CHECK(metal_mma256_nt_for_test(21, 4, 4096u, 2048) == 0);
+        }
+
+        // Atomic rollback via M3_OPS_OPT=0
+        set_metal_m3_ops_opt_for_test(0);
+        CHECK(!metal_lowbit_mma256_enabled());
+        for (int tp : lowbit_types) {
+            CHECK(metal_mma256_nt_for_test(tp, 4, 19968u, 6656) == 0);
+            CHECK(metal_mma256_nt_for_test(tp, 8, 512u, 512) == 0);
+        }
+
+        // Atomic rollback via AUTOTUNE=0 (even with explicit M3_OPS_OPT=1)
+        set_metal_m3_ops_opt_for_test(1);
+        set_metal_autotune_override_for_test(0);
+        CHECK(!metal_lowbit_mma256_enabled());
+        for (int tp : lowbit_types) CHECK(metal_mma256_nt_for_test(tp, 4, 19968u, 6656) == 0);
+
+        // Atomic rollback via optimize=false
+        set_metal_autotune_override_for_test(1);
+        strata::gpu::metal::set_optimize(false);
+        CHECK(!metal_lowbit_mma256_enabled());
+        strata::gpu::metal::set_optimize(true);
+    }
+
+    // 2. Strict zero-extrapolation negative matrix: every non-whitelisted SKU stays lowbit_mma256=false by default;
+    //    explicit M3_OPS_OPT=1 allows opt-in testing on Apple7..10 while Apple11 stays strictly false.
+    const MetalHwTopo neg_skus[] = {
+        make_topo(false, false, 15,  8, 16),
+        make_topo(false, false, 15, 10, 16),
+        make_topo(false, false, 15, 10, 18),
+        make_topo(false, false, 15, 14, 24),
+        make_topo(false, false, 15, 30, 36),
+        make_topo(false, false, 16, 10, 16),
+        make_topo(false, false, 16, 10, 24),
+        make_topo(false, false, 16, 20, 48),
+        make_topo(false, false, 13,  8, 16),
+        make_topo(false, false, 14, 10, 24),
+        make_topo(true,  false, 17,  8, 16),
+        make_topo(true,  false, 17, 20, 64),
+        make_topo(true,  false, 17, 64, 256),
+        make_topo(true,  true,  18, 20, 64),
+    };
+    for (const MetalHwTopo& t : neg_skus) {
+        CHECK(!is_apple9_m3_24g_tier(t));
+        for (bool at : {true, false}) {
+            for (bool broad : {false, true}) {
+                for (bool muse : {false, true}) {
+                    CHECK(!metal_tier_defaults(t, at, broad, muse).lowbit_mma256);
+                }
+            }
+        }
+        set_hw_topo_override_for_test(&t);
+        strata::gpu::metal::set_optimize(true);
+        set_metal_autotune_override_for_test(1);
+        set_metal_m3_ops_opt_for_test(-1);
+        if (env_unset) {
+            CHECK(!metal_lowbit_mma256_enabled());
+            for (int tp : lowbit_types) CHECK(metal_mma256_nt_for_test(tp, 4, 19968u, 6656) == 0);
+        }
+        // Explicit opt-in via M3_OPS_OPT=1
+        set_metal_m3_ops_opt_for_test(1);
+        CHECK(metal_lowbit_mma256_enabled() == !t.is_apple11);
+        for (int tp : lowbit_types) {
+            CHECK(metal_mma256_nt_for_test(tp, 4, 19968u, 6656) == (t.is_apple11 ? 0 : 2));
+            CHECK(metal_mma256_nt_for_test(tp, 4, 512u, 512) == (t.is_apple11 ? 0 : 1));
+        }
+    }
+
+    set_hw_topo_override_for_test(nullptr);
+    set_metal_autotune_override_for_test(-1);
+    set_metal_m3_ops_opt_for_test(-1);
+    strata::gpu::metal::set_optimize(prev_opt);
+}
+
 int main() {
     test_live_iokit_probe();
     test_closed_form_equations();
@@ -8630,6 +8767,7 @@ int main() {
     test_df2_head_slice_2seg_whitelist();
     test_orthogonal_ram_band_memory_and_compute_layers();
     test_df2_q4_mma32_r16_whitelist();
+    test_apple9_m3_24g_lowbit_mma256_whitelist();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;
